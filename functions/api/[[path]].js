@@ -1559,30 +1559,11 @@ async function runProgramTick(env, opts = {}) {
       }
       try {
         const content = String(it.text).trim();
-        const message = await insertEntity(env, 'Message', {
-          conversation_id: [coach.id, login.id].sort().join('-'),
-          sender_id: coach.id,
-          sender_name: coach.full_name || 'Coach',
-          receiver_id: login.id,
-          receiver_name: client.full_name || login.full_name || 'Client',
-          content,
-          media_urls: [],
-          timestamp: nowISO(),
-          read: false,
-          program_id: enr.program_id,
-          enrollment_id: enr.id,
-          program_item_id: it.item_id,
-        }, coach.email);
-        const notif = {
-          user_id: login.id, type: 'message', title: 'New message',
-          message: `${coach.full_name || 'Coach'}: ${content.substring(0, 50)}${content.length > 50 ? '...' : ''}`,
-          link: '/Messages',
-        };
-        await insertEntity(env, 'Notification', notif, coach.email);
-        logEntity = await patchEntity(env, logEntity, { status: 'sent', sent_at: nowISO(), message_id: message.id });
+        // Messaging: program check-ins arrive as a private chat from the coach.
+        const sent = await chatSystemDirect(env, coach, login.id, content);
+        if (sent.error) throw new Error(sent.error);
+        logEntity = await patchEntity(env, logEntity, { status: 'sent', sent_at: nowISO(), message_id: sent.message_id, conversation_id: sent.conversation_id });
         summary.sent++;
-        const p = pushForNotification(env, coach, notif);
-        if (env.__waitUntil) env.__waitUntil(p); else await p;
       } catch (e) {
         await patchEntity(env, logEntity, { status: 'failed', error: String(e?.message || e).slice(0, 200) });
         summary.failed++;
@@ -4713,6 +4694,718 @@ const PUBLIC_FUNCTIONS = new Set(['getAppLogo', 'submitContact',
   'publicPlans', 'publicCheckout', // Phase 4: SALES
 ]);
 
+// ===== Messaging =====
+// Every user has an inbox of chats: private (dm) and group. Rules:
+//  - Staff can message anyone; members can message staff, and other members
+//    unless either one blocked the other or the other turned member messages off
+//    (on by default). Child accounts (linked to a guardian) only talk to staff
+//    and their own guardians.
+//  - Anyone can create a group. Every admin is a moderator of every group
+//    (added muted, can't leave). Group owners/moderators add and remove people.
+//  - Admins can read any chat that has a staff member in it (coach inboxes) and
+//    every group, but not private chats between members unless one was reported.
+//  - Photos, videos and voice notes live in R2 under chat/<conversation>/ and are
+//    served only through short-lived signed links handed to people who can read
+//    that chat.
+const CHAT_SCHEMA = [
+  `CREATE TABLE IF NOT EXISTS chat_conversations (
+    id TEXT PRIMARY KEY, kind TEXT NOT NULL, name TEXT, dm_key TEXT UNIQUE, created_by TEXT,
+    created_date TEXT NOT NULL, updated_date TEXT NOT NULL, last_message_at TEXT, last_preview TEXT,
+    last_sender_id TEXT, reported_at TEXT)`,
+  `CREATE TABLE IF NOT EXISTS chat_members (
+    conversation_id TEXT NOT NULL, user_id TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'member',
+    joined_date TEXT NOT NULL, last_read_at TEXT, muted INTEGER NOT NULL DEFAULT 0, typing_at TEXT, left_date TEXT,
+    PRIMARY KEY (conversation_id, user_id))`,
+  `CREATE INDEX IF NOT EXISTS idx_chat_members_user ON chat_members(user_id)`,
+  `CREATE TABLE IF NOT EXISTS chat_messages (
+    id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, sender_id TEXT NOT NULL, sender_name TEXT,
+    body TEXT, attachments TEXT, reactions TEXT, reply_to TEXT, created_date TEXT NOT NULL,
+    edited_date TEXT, deleted_date TEXT, deleted_by TEXT)`,
+  `CREATE INDEX IF NOT EXISTS idx_chat_messages_conv ON chat_messages(conversation_id, created_date)`,
+  `CREATE INDEX IF NOT EXISTS idx_chat_messages_sender ON chat_messages(sender_id, created_date)`,
+  `CREATE TABLE IF NOT EXISTS chat_blocks (blocker_id TEXT NOT NULL, blocked_id TEXT NOT NULL, created_date TEXT NOT NULL,
+    PRIMARY KEY (blocker_id, blocked_id))`,
+  `CREATE TABLE IF NOT EXISTS chat_reports (
+    id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, message_id TEXT, reporter_id TEXT NOT NULL, reason TEXT,
+    status TEXT NOT NULL DEFAULT 'open', created_date TEXT NOT NULL, resolved_by TEXT, resolved_date TEXT)`,
+];
+const CHAT_MAX_BODY = 4000;
+const CHAT_MAX_GROUP = 200;
+const CHAT_RATE_PER_MIN = 30;
+const CHAT_MEDIA_TTL_SEC = 6 * 3600;
+const CHAT_MEDIA = {
+  image: { max: 20 * 1024 * 1024, types: /^image\/(jpeg|png|gif|webp|heic|heif|avif)$/ },
+  video: { max: 100 * 1024 * 1024, types: /^video\/(mp4|quicktime|webm|3gpp|x-m4v)$/ },
+  audio: { max: 25 * 1024 * 1024, types: /^audio\/(webm|ogg|mp4|mpeg|aac|x-m4a|m4a|wav|x-wav)$/ },
+};
+const chatKindOf = (type) => Object.keys(CHAT_MEDIA).find((k) => CHAT_MEDIA[k].types.test(String(type || '').toLowerCase().split(';')[0])) || null;
+let chatSchemaReady = false;
+async function ensureChatSchema(env) {
+  if (chatSchemaReady) return;
+  for (const s of CHAT_SCHEMA) await env.DB.prepare(s).run();
+  chatSchemaReady = true;
+}
+
+// People: id -> { id, name, staff, admin, child?, member_dms, disabled }
+async function chatUsers(env, ids) {
+  const uniq = [...new Set(ids.filter(Boolean))];
+  const out = new Map();
+  for (let i = 0; i < uniq.length; i += 80) {
+    const part = uniq.slice(i, i + 80);
+    const { results } = await env.DB.prepare(`SELECT id, email, full_name, role, user_type, data FROM users WHERE id IN (${inList(part)})`).bind(...part).all();
+    for (const r of results) {
+      let d = {}; try { d = JSON.parse(r.data || '{}'); } catch { /* bad json */ }
+      const role = resolveRole(env, r.email, r.role);
+      out.set(r.id, { id: r.id, name: r.full_name || 'Someone', admin: role === 'admin', staff: role === 'admin' || r.user_type === 'trainer', member_dms: d.chat_member_dms !== false, disabled: !!d.disabled });
+    }
+  }
+  return out;
+}
+const chatIsStaff = (u) => !!u && (u.role === 'admin' || u.user_type === 'trainer');
+
+async function chatAdminIds(env) {
+  const emails = (env.ADMIN_EMAILS || '').split(',').map((e) => e.trim().toLowerCase()).filter(Boolean);
+  if (!emails.length) return [];
+  const { results } = await env.DB.prepare(`SELECT id FROM users WHERE lower(email) IN (${inList(emails)})`).bind(...emails).all();
+  return results.map((r) => r.id);
+}
+
+// Client records signed in as this login (by user_id or email).
+async function chatClientIdsOf(env, userId) {
+  const row = await env.DB.prepare('SELECT email FROM users WHERE id = ?').bind(userId).first();
+  if (!row) return [];
+  const { results } = await env.DB.prepare(
+    `SELECT id FROM entities WHERE entity_type='Client' AND (json_extract(data,'$.user_id') = ? OR lower(json_extract(data,'$.email')) = lower(?))`
+  ).bind(userId, row.email).all();
+  return results.map((r) => r.id);
+}
+// A child login: its Client is linked to a guardian. Returns the guardians' login ids, or null if not a child.
+async function chatGuardiansOf(env, userId) {
+  const ids = await chatClientIdsOf(env, userId);
+  if (!ids.length) return null;
+  const { results } = await env.DB.prepare(
+    `SELECT e.data, e.id FROM client_guardians g JOIN entities e ON e.id = g.guardian_client_id AND e.entity_type='Client'
+     WHERE g.removed_date IS NULL AND g.client_id IN (${inList(ids)})`
+  ).bind(...ids).all();
+  if (!results.length) return null;
+  const logins = [];
+  for (const r of results) {
+    let d = {}; try { d = JSON.parse(r.data || '{}'); } catch { /* bad json */ }
+    if (d.user_id) logins.push(d.user_id);
+    else if (d.email) { const u = await env.DB.prepare('SELECT id FROM users WHERE lower(email) = lower(?)').bind(d.email).first(); if (u) logins.push(u.id); }
+  }
+  return logins;
+}
+async function chatBlocked(env, a, b) {
+  const r = await env.DB.prepare('SELECT 1 FROM chat_blocks WHERE (blocker_id = ? AND blocked_id = ?) OR (blocker_id = ? AND blocked_id = ?) LIMIT 1').bind(a, b, b, a).first();
+  return !!r;
+}
+
+// Can `me` (full user) start or continue a private chat with targetId? Returns null or a reason.
+async function chatDmProblem(env, me, targetId) {
+  if (!targetId || targetId === me.id) return 'Pick someone else to message.';
+  const t = (await chatUsers(env, [targetId])).get(targetId);
+  if (!t || t.disabled) return 'That person can\'t get messages.';
+  if (chatIsStaff(me) || t.staff) return null;
+  const [myGuardians, theirGuardians] = await Promise.all([chatGuardiansOf(env, me.id), chatGuardiansOf(env, targetId)]);
+  if (myGuardians && !myGuardians.includes(targetId)) return 'Kids\' accounts can message coaches and their parents.';
+  if (theirGuardians && !theirGuardians.includes(me.id)) return 'Kids\' accounts can only get messages from coaches and their parents.';
+  if (myGuardians || theirGuardians) return null;
+  if (await chatBlocked(env, me.id, targetId)) return 'You can\'t message this person.';
+  if (!t.member_dms) return `${t.name} isn't taking messages from other members.`;
+  return null;
+}
+// Adding someone to a group: child accounts only by staff or their guardian.
+async function chatAddProblem(env, me, targetId) {
+  const t = (await chatUsers(env, [targetId])).get(targetId);
+  if (!t || t.disabled) return 'That person can\'t be added.';
+  if (chatIsStaff(me) || t.staff) return null;
+  const g = await chatGuardiansOf(env, targetId);
+  if (g && !g.includes(me.id)) return 'Only a coach or a parent can add a kid\'s account to a group.';
+  return null;
+}
+
+async function chatConversation(env, id) {
+  return env.DB.prepare('SELECT * FROM chat_conversations WHERE id = ?').bind(id || '').first();
+}
+async function chatMembers(env, convId, { all = false } = {}) {
+  const { results } = await env.DB.prepare(`SELECT * FROM chat_members WHERE conversation_id = ?${all ? '' : ' AND left_date IS NULL'}`).bind(convId).all();
+  return results;
+}
+// What `user` may do with conversation `conv`: { read, post, moderate, member, viewer }
+async function chatAccess(env, user, conv, members) {
+  if (!conv) return { read: false };
+  members = members || await chatMembers(env, conv.id);
+  const mine = members.find((m) => m.user_id === user.id);
+  const admin = user.role === 'admin';
+  let read = !!mine;
+  if (!read && admin) {
+    if (conv.kind === 'group' || conv.reported_at) read = true;
+    else {
+      const people = await chatUsers(env, members.map((m) => m.user_id));
+      read = [...people.values()].some((p) => p.staff);
+    }
+  }
+  const moderate = admin || (conv.kind === 'group' && !!mine && (mine.role === 'owner' || mine.role === 'moderator'));
+  return { read, post: !!mine, moderate: read && moderate, member: mine || null, viewer: read && !mine };
+}
+
+async function chatSign(env, key, exp) {
+  const k = await hmacKey(env.AUTH_SECRET || 'dev-insecure-secret');
+  return b64url(await crypto.subtle.sign('HMAC', k, enc.encode(`chat:${key}:${exp}`)));
+}
+async function chatMediaUrl(env, origin, key) {
+  const exp = Math.floor(Date.now() / 1000) + CHAT_MEDIA_TTL_SEC;
+  return `${origin}/api/chat/media/${key}?e=${exp}&s=${await chatSign(env, key, exp)}`;
+}
+const chatJson = (s, fallback) => { try { return s ? JSON.parse(s) : fallback; } catch { return fallback; } };
+async function chatShapeMessage(env, origin, m) {
+  const deleted = !!m.deleted_date;
+  const atts = deleted ? [] : chatJson(m.attachments, []);
+  return {
+    id: m.id, conversation_id: m.conversation_id, sender_id: m.sender_id, sender_name: m.sender_name,
+    body: deleted ? '' : (m.body || ''), created_date: m.created_date, edited_date: m.edited_date || null,
+    deleted: deleted, reply_to: m.reply_to || null, reactions: deleted ? {} : chatJson(m.reactions, {}),
+    attachments: await Promise.all(atts.map(async (a) => ({ ...a, url: await chatMediaUrl(env, origin, a.key) }))),
+  };
+}
+const chatPreview = (body, atts) => {
+  const t = String(body || '').trim();
+  if (t) return t.length > 80 ? `${t.slice(0, 77)}...` : t;
+  const k = atts?.[0]?.kind;
+  return k === 'image' ? '📷 Photo' : k === 'video' ? '🎬 Video' : k === 'audio' ? '🎤 Voice message' : 'Message';
+};
+
+async function chatAddMember(env, convId, userId, role = 'member', muted = 0) {
+  await env.DB.prepare(
+    `INSERT INTO chat_members (conversation_id, user_id, role, joined_date, muted) VALUES (?,?,?,?,?)
+     ON CONFLICT (conversation_id, user_id) DO UPDATE SET left_date = NULL, role = CASE WHEN chat_members.role = 'moderator' THEN 'moderator' ELSE excluded.role END`
+  ).bind(convId, userId, role, nowISO(), muted).run();
+}
+// Every admin sits in every group as a muted moderator.
+async function chatSyncAdmins(env, convId) {
+  for (const id of await chatAdminIds(env)) {
+    await env.DB.prepare(
+      `INSERT INTO chat_members (conversation_id, user_id, role, joined_date, muted) VALUES (?,?,'moderator',?,1)
+       ON CONFLICT (conversation_id, user_id) DO UPDATE SET role = 'moderator', left_date = NULL`
+    ).bind(convId, id, nowISO()).run();
+  }
+}
+async function chatSyncAdminEverywhere(env, adminId) {
+  await env.DB.prepare(
+    `INSERT INTO chat_members (conversation_id, user_id, role, joined_date, muted)
+     SELECT c.id, ?, 'moderator', ?, 1 FROM chat_conversations c WHERE c.kind = 'group'
+       AND NOT EXISTS (SELECT 1 FROM chat_members m WHERE m.conversation_id = c.id AND m.user_id = ? AND m.left_date IS NULL AND m.role = 'moderator')
+     ON CONFLICT (conversation_id, user_id) DO UPDATE SET role = 'moderator', left_date = NULL`
+  ).bind(adminId, nowISO(), adminId).run();
+}
+
+async function chatOpenDm(env, me, targetId) {
+  const problem = await chatDmProblem(env, me, targetId);
+  if (problem) return { error: problem };
+  const key = [me.id, targetId].sort().join(':');
+  let conv = await env.DB.prepare('SELECT * FROM chat_conversations WHERE dm_key = ?').bind(key).first();
+  if (!conv) {
+    const id = uid(); const now = nowISO();
+    await env.DB.prepare('INSERT OR IGNORE INTO chat_conversations (id, kind, dm_key, created_by, created_date, updated_date) VALUES (?,?,?,?,?,?)')
+      .bind(id, 'dm', key, me.id, now, now).run();
+    conv = await env.DB.prepare('SELECT * FROM chat_conversations WHERE dm_key = ?').bind(key).first();
+  }
+  await chatAddMember(env, conv.id, me.id);
+  await chatAddMember(env, conv.id, targetId);
+  return { conversation: conv };
+}
+
+// Store one message and notify. Used by chatSend and by app features that
+// message someone (program check-ins, meal notes, video call invites).
+async function chatPost(env, user, conv, { body = '', attachments = [], reply_to = null } = {}) {
+  const now = nowISO();
+  const id = uid();
+  await env.DB.prepare(
+    'INSERT INTO chat_messages (id, conversation_id, sender_id, sender_name, body, attachments, reactions, reply_to, created_date) VALUES (?,?,?,?,?,?,?,?,?)'
+  ).bind(id, conv.id, user.id, user.full_name || 'Someone', body, JSON.stringify(attachments), '{}', reply_to, now).run();
+  await env.DB.prepare('UPDATE chat_conversations SET last_message_at = ?, last_preview = ?, last_sender_id = ?, updated_date = ? WHERE id = ?')
+    .bind(now, chatPreview(body, attachments), user.id, now, conv.id).run();
+  await env.DB.prepare('UPDATE chat_members SET last_read_at = ?, typing_at = NULL WHERE conversation_id = ? AND user_id = ?').bind(now, conv.id, user.id).run();
+  const members = await chatMembers(env, conv.id);
+  const p = (async () => {
+    for (const m of members) {
+      if (m.user_id === user.id || m.muted) continue;
+      await sendPushToUser(env, m.user_id, {
+        title: conv.kind === 'group' ? (conv.name || 'Group chat') : 'New message',
+        body: conv.kind === 'group' ? `${user.full_name || 'Someone'} sent a message.` : `${user.full_name || 'Someone'} sent you a message.`,
+        url: `/Messages?c=${conv.id}`, tag: `chat-${conv.id}`,
+      });
+    }
+  })();
+  if (env.__waitUntil) env.__waitUntil(p); else await p;
+  return id;
+}
+// For other features: open (or reuse) a private chat and send text. Never throws.
+async function chatSystemDirect(env, fromUser, toUserId, text) {
+  try {
+    await ensureChatSchema(env);
+    const r = await chatOpenDm(env, fromUser, toUserId);
+    if (r.error) return { error: r.error };
+    const id = await chatPost(env, fromUser, r.conversation, { body: String(text || '').slice(0, CHAT_MAX_BODY) });
+    return { conversation_id: r.conversation.id, message_id: id };
+  } catch (e) { return { error: String(e?.message || e) }; }
+}
+
+async function chatUnreadCount(env, userId) {
+  const r = await env.DB.prepare(
+    `SELECT COUNT(*) AS n FROM chat_messages x JOIN chat_members m ON m.conversation_id = x.conversation_id AND m.user_id = ?
+     WHERE m.left_date IS NULL AND m.muted = 0 AND x.sender_id != ? AND x.deleted_date IS NULL AND (m.last_read_at IS NULL OR x.created_date > m.last_read_at)`
+  ).bind(userId, userId).first();
+  return r?.n || 0;
+}
+
+async function chatInboxFor(env, viewer, ownerId, origin) {
+  const { results: rows } = await env.DB.prepare(
+    `SELECT c.*, m.role AS my_role, m.muted AS my_muted, m.last_read_at AS my_read,
+       (SELECT COUNT(*) FROM chat_messages x WHERE x.conversation_id = c.id AND x.sender_id != ? AND x.deleted_date IS NULL
+          AND (m.last_read_at IS NULL OR x.created_date > m.last_read_at)) AS unread
+     FROM chat_members m JOIN chat_conversations c ON c.id = m.conversation_id
+     WHERE m.user_id = ? AND m.left_date IS NULL AND (c.kind = 'group' OR c.last_message_at IS NOT NULL OR c.created_by = ?)
+     ORDER BY COALESCE(c.last_message_at, c.created_date) DESC LIMIT 300`
+  ).bind(ownerId, ownerId, ownerId).all();
+  const ids = rows.map((r) => r.id);
+  const memberRows = [];
+  for (let i = 0; i < ids.length; i += 80) {
+    const part = ids.slice(i, i + 80);
+    const { results } = await env.DB.prepare(`SELECT conversation_id, user_id, role FROM chat_members WHERE left_date IS NULL AND conversation_id IN (${inList(part)})`).bind(...part).all();
+    memberRows.push(...results);
+  }
+  const people = await chatUsers(env, [...memberRows.map((m) => m.user_id), ...rows.map((r) => r.last_sender_id)]);
+  const conversations = rows.map((c) => {
+    const ms = memberRows.filter((m) => m.conversation_id === c.id);
+    const others = ms.filter((m) => m.user_id !== ownerId);
+    const other = c.kind === 'dm' ? people.get(others[0]?.user_id) : null;
+    return {
+      id: c.id, kind: c.kind,
+      name: c.kind === 'group' ? (c.name || 'Group') : (other?.name || 'Chat'),
+      other_id: other?.id || null, other_is_staff: !!other?.staff,
+      member_count: ms.length,
+      members: ms.slice(0, 8).map((m) => ({ id: m.user_id, name: people.get(m.user_id)?.name || 'Someone', role: m.role, staff: !!people.get(m.user_id)?.staff })),
+      last_message_at: c.last_message_at, last_preview: c.last_preview || '',
+      last_sender_name: c.last_sender_id ? (c.last_sender_id === ownerId ? 'You' : people.get(c.last_sender_id)?.name || '') : '',
+      unread: viewer.id === ownerId ? c.unread : 0,
+      muted: !!c.my_muted, my_role: c.my_role,
+    };
+  });
+  void origin;
+  return conversations;
+}
+
+async function runChatFunction(name, payload, ctx) {
+  const { env, user, url } = ctx;
+  if (!user) return { success: false, error: 'Not logged in' };
+  await ensureChatSchema(env);
+  const origin = url?.origin || '';
+  const admin = user.role === 'admin';
+  const loadConv = async (id) => {
+    const conv = await chatConversation(env, id);
+    if (!conv) return { error: 'Chat not found.' };
+    const members = await chatMembers(env, conv.id);
+    const access = await chatAccess(env, user, conv, members);
+    if (!access.read) return { error: 'Chat not found.' };
+    return { conv, members, access };
+  };
+  switch (name) {
+    case 'chatUnread':
+      return { success: true, count: await chatUnreadCount(env, user.id) };
+
+    case 'chatInbox': {
+      let ownerId = user.id;
+      let viewing = null;
+      if (payload?.as_user_id && payload.as_user_id !== user.id) {
+        if (!admin) return { success: false, error: 'Only an admin can view another inbox.' };
+        const t = (await chatUsers(env, [payload.as_user_id])).get(payload.as_user_id);
+        if (!t || !t.staff) return { success: false, error: 'You can view staff inboxes only.' };
+        ownerId = t.id; viewing = { id: t.id, name: t.name };
+      } else if (admin) {
+        await chatSyncAdminEverywhere(env, user.id);
+      }
+      // A staff inbox only holds chats with that staff member in them, so an admin may read all of it.
+      const conversations = await chatInboxFor(env, user, ownerId, origin);
+      const me = (await chatUsers(env, [user.id])).get(user.id);
+      const out = { success: true, conversations, viewing, me: { id: user.id, name: user.full_name, staff: chatIsStaff(user), admin, member_dms: me?.member_dms !== false } };
+      if (admin) {
+        const { results: staff } = await env.DB.prepare(`SELECT id, full_name, email, role FROM users WHERE user_type = 'trainer' OR role = 'admin' ORDER BY full_name`).all();
+        out.staff = staff.filter((s) => s.id !== user.id).map((s) => ({ id: s.id, name: s.full_name || 'Staff' }));
+        out.open_reports = (await env.DB.prepare(`SELECT COUNT(*) AS n FROM chat_reports WHERE status = 'open'`).first())?.n || 0;
+      }
+      return out;
+    }
+
+    case 'chatPeople': {
+      const q = String(payload?.q || '').trim().toLowerCase();
+      const { results } = await env.DB.prepare(
+        `SELECT id, email, full_name, role, user_type, data FROM users WHERE id != ? ${q ? `AND lower(full_name) LIKE ?` : ''} ORDER BY full_name LIMIT 400`
+      ).bind(...(q ? [user.id, `%${q}%`] : [user.id])).all();
+      const people = [];
+      const purpose = payload?.purpose === 'group' ? 'group' : 'dm';
+      for (const r of results) {
+        let d = {}; try { d = JSON.parse(r.data || '{}'); } catch { /* bad json */ }
+        if (d.disabled) continue;
+        const staff = resolveRole(env, r.email, r.role) === 'admin' || r.user_type === 'trainer';
+        let problem = null;
+        if (!chatIsStaff(user) && !staff) problem = purpose === 'group' ? await chatAddProblem(env, user, r.id) : await chatDmProblem(env, user, r.id);
+        if (problem && purpose === 'dm') continue;
+        people.push({ id: r.id, name: r.full_name || 'Someone', staff, can_add: !problem });
+        if (people.length >= 100) break;
+      }
+      return { success: true, people };
+    }
+
+    case 'chatOpenDirect': {
+      const r = await chatOpenDm(env, user, payload?.user_id);
+      if (r.error) return { success: false, error: r.error };
+      return { success: true, conversation_id: r.conversation.id };
+    }
+
+    case 'chatSendDirect': {
+      // For app features (meal notes, video invites): to_user_id, or client_id -> that client's login.
+      let to = payload?.to_user_id;
+      if (!to && payload?.client_id) {
+        const c = await getEntityById(env, 'Client', payload.client_id);
+        to = c?.user_id || null;
+        if (!to && c?.email) to = (await env.DB.prepare('SELECT id FROM users WHERE lower(email) = lower(?)').bind(c.email).first())?.id;
+      }
+      if (!to) return { success: false, error: 'That person has no app account yet.' };
+      const body = String(payload?.text || '').trim().slice(0, CHAT_MAX_BODY);
+      if (!body) return { success: false, error: 'Write a message first.' };
+      const r = await chatSystemDirect(env, user, to, body);
+      return r.error ? { success: false, error: r.error } : { success: true, ...r };
+    }
+
+    case 'chatCreateGroup': {
+      const nameStr = String(payload?.name || '').trim().slice(0, 80);
+      if (!nameStr) return { success: false, error: 'Give the group a name.' };
+      const ids = [...new Set((Array.isArray(payload?.member_ids) ? payload.member_ids : []).filter((x) => x && x !== user.id))];
+      if (ids.length + 1 > CHAT_MAX_GROUP) return { success: false, error: `Groups can have up to ${CHAT_MAX_GROUP} people.` };
+      for (const id of ids) {
+        const p = await chatAddProblem(env, user, id);
+        if (p) return { success: false, error: p };
+      }
+      const id = uid(); const now = nowISO();
+      await env.DB.prepare('INSERT INTO chat_conversations (id, kind, name, created_by, created_date, updated_date) VALUES (?,?,?,?,?,?)')
+        .bind(id, 'group', nameStr, user.id, now, now).run();
+      await chatAddMember(env, id, user.id, 'owner');
+      for (const m of ids) await chatAddMember(env, id, m, 'member');
+      await chatSyncAdmins(env, id);
+      if (admin) await env.DB.prepare(`UPDATE chat_members SET muted = 0 WHERE conversation_id = ? AND user_id = ?`).bind(id, user.id).run();
+      return { success: true, conversation_id: id };
+    }
+
+    case 'chatMessages': {
+      const r = await loadConv(payload?.conversation_id);
+      if (r.error) return { success: false, error: r.error };
+      const { conv, members, access } = r;
+      const limit = Math.min(Math.max(Number(payload?.limit) || 50, 1), 200);
+      let rows;
+      if (payload?.after) {
+        ({ results: rows } = await env.DB.prepare('SELECT * FROM chat_messages WHERE conversation_id = ? AND created_date > ? ORDER BY created_date ASC LIMIT ?').bind(conv.id, payload.after, limit).all());
+      } else {
+        const before = payload?.before || '9999';
+        ({ results: rows } = await env.DB.prepare('SELECT * FROM chat_messages WHERE conversation_id = ? AND created_date < ? ORDER BY created_date DESC LIMIT ?').bind(conv.id, before, limit).all());
+        rows.reverse();
+      }
+      // Edits, deletes and reactions on recent messages: send the last 50 ids' state too when polling.
+      let changed = [];
+      if (payload?.after && payload?.since_change) {
+        ({ results: changed } = await env.DB.prepare(
+          `SELECT * FROM chat_messages WHERE conversation_id = ? AND created_date <= ? AND (edited_date > ? OR deleted_date > ? OR id IN (SELECT id FROM chat_messages WHERE conversation_id = ? ORDER BY created_date DESC LIMIT 50))`
+        ).bind(conv.id, payload.after, payload.since_change, payload.since_change, conv.id).all());
+      }
+      const now = nowISO();
+      if (access.member && payload?.mark_read !== false) {
+        await env.DB.prepare('UPDATE chat_members SET last_read_at = ? WHERE conversation_id = ? AND user_id = ?').bind(now, conv.id, user.id).run();
+      }
+      const people = await chatUsers(env, members.map((m) => m.user_id));
+      const typingCut = new Date(Date.now() - 6000).toISOString();
+      const others = members.filter((m) => m.user_id !== user.id);
+      const otherDm = conv.kind === 'dm' ? others[0] : null;
+      let dmProblem = null;
+      if (otherDm && access.member) dmProblem = await chatDmProblem(env, user, otherDm.user_id);
+      return {
+        success: true,
+        conversation: {
+          id: conv.id, kind: conv.kind,
+          name: conv.kind === 'group' ? (conv.name || 'Group') : (people.get(otherDm?.user_id)?.name || 'Chat'),
+          other_id: otherDm?.user_id || null, other_is_staff: !!people.get(otherDm?.user_id)?.staff,
+          created_by: conv.created_by, reported: !!conv.reported_at,
+          members: members.map((m) => ({ id: m.user_id, name: people.get(m.user_id)?.name || 'Someone', role: m.role, staff: !!people.get(m.user_id)?.staff, admin: !!people.get(m.user_id)?.admin, last_read_at: m.last_read_at })),
+          typing: others.filter((m) => m.typing_at && m.typing_at > typingCut).map((m) => people.get(m.user_id)?.name || 'Someone'),
+        },
+        me: { id: user.id, role: access.member?.role || null, muted: !!access.member?.muted },
+        can_post: access.post && !dmProblem, post_problem: access.post ? dmProblem : 'You\'re viewing this chat. Only people in it can reply.',
+        can_moderate: access.moderate, viewer: access.viewer,
+        messages: await Promise.all(rows.map((m) => chatShapeMessage(env, origin, m))),
+        changed: await Promise.all(changed.map((m) => chatShapeMessage(env, origin, m))),
+        has_more: !payload?.after && rows.length === limit,
+        server_time: now,
+      };
+    }
+
+    case 'chatSend': {
+      const r = await loadConv(payload?.conversation_id);
+      if (r.error) return { success: false, error: r.error };
+      const { conv, members, access } = r;
+      if (!access.post) return { success: false, error: 'Only people in this chat can send messages.' };
+      if (conv.kind === 'dm') {
+        const other = members.find((m) => m.user_id !== user.id);
+        const p = other ? await chatDmProblem(env, user, other.user_id) : 'This chat is closed.';
+        if (p) return { success: false, error: p };
+      }
+      const body = String(payload?.text || '').trim();
+      if (body.length > CHAT_MAX_BODY) return { success: false, error: `Messages can be up to ${CHAT_MAX_BODY} characters.` };
+      const raw = Array.isArray(payload?.attachments) ? payload.attachments.slice(0, 10) : [];
+      const attachments = [];
+      for (const a of raw) {
+        const key = String(a?.key || '');
+        if (!key.startsWith(`chat/${conv.id}/`) || key.includes('..')) return { success: false, error: 'That file doesn\'t belong to this chat.' };
+        const head = env.FILES ? await env.FILES.head(key) : null;
+        if (!head) return { success: false, error: 'A file didn\'t finish uploading. Try again.' };
+        const type = head.httpMetadata?.contentType || '';
+        const kind = chatKindOf(type);
+        if (!kind) return { success: false, error: 'That kind of file can\'t be sent.' };
+        attachments.push({ key, kind, type, size: head.size, duration: Number(a.duration) > 0 ? Math.round(Number(a.duration)) : null, width: Number(a.width) || null, height: Number(a.height) || null });
+      }
+      if (!body && !attachments.length) return { success: false, error: 'Write a message first.' };
+      const since = new Date(Date.now() - 60000).toISOString();
+      const recent = await env.DB.prepare('SELECT COUNT(*) AS n FROM chat_messages WHERE sender_id = ? AND created_date > ?').bind(user.id, since).first();
+      if ((recent?.n || 0) >= CHAT_RATE_PER_MIN) return { success: false, error: 'You\'re sending messages too fast. Wait a moment.' };
+      let replyTo = null;
+      if (payload?.reply_to) {
+        const rt = await env.DB.prepare('SELECT id FROM chat_messages WHERE id = ? AND conversation_id = ?').bind(payload.reply_to, conv.id).first();
+        replyTo = rt?.id || null;
+      }
+      const id = await chatPost(env, user, conv, { body, attachments, reply_to: replyTo });
+      const row = await env.DB.prepare('SELECT * FROM chat_messages WHERE id = ?').bind(id).first();
+      return { success: true, message: await chatShapeMessage(env, origin, row) };
+    }
+
+    case 'chatEdit': case 'chatDelete': case 'chatReact': {
+      const m = await env.DB.prepare('SELECT * FROM chat_messages WHERE id = ?').bind(payload?.message_id || '').first();
+      if (!m) return { success: false, error: 'Message not found.' };
+      const r = await loadConv(m.conversation_id);
+      if (r.error) return { success: false, error: 'Message not found.' };
+      if (m.deleted_date) return { success: false, error: 'That message was deleted.' };
+      const now = nowISO();
+      if (name === 'chatEdit') {
+        if (m.sender_id !== user.id) return { success: false, error: 'You can only edit your own messages.' };
+        const body = String(payload?.text || '').trim();
+        if (!body && !chatJson(m.attachments, []).length) return { success: false, error: 'Write something, or delete the message.' };
+        if (body.length > CHAT_MAX_BODY) return { success: false, error: `Messages can be up to ${CHAT_MAX_BODY} characters.` };
+        await env.DB.prepare('UPDATE chat_messages SET body = ?, edited_date = ? WHERE id = ?').bind(body, now, m.id).run();
+      } else if (name === 'chatDelete') {
+        const own = m.sender_id === user.id;
+        if (!own && !r.access.moderate) return { success: false, error: 'You can only delete your own messages.' };
+        await env.DB.prepare('UPDATE chat_messages SET deleted_date = ?, deleted_by = ?, body = NULL WHERE id = ?').bind(now, user.id, m.id).run();
+        if (env.FILES) for (const a of chatJson(m.attachments, [])) { try { await env.FILES.delete(a.key); } catch { /* already gone */ } }
+        if (!own) await audit(env, { actor: user.email, action: 'chat_delete_message', target: 'chat', targetId: m.id, detail: `conversation ${m.conversation_id}`, request: ctx.request });
+      } else {
+        if (!r.access.post) return { success: false, error: 'Only people in this chat can react.' };
+        const emoji = String(payload?.emoji || '').trim();
+        if (!emoji || emoji.length > 8) return { success: false, error: 'Pick a reaction.' };
+        const rx = chatJson(m.reactions, {});
+        const list = new Set(rx[emoji] || []);
+        if (list.has(user.id)) list.delete(user.id); else list.add(user.id);
+        if (list.size) rx[emoji] = [...list]; else delete rx[emoji];
+        if (Object.keys(rx).length > 20) return { success: false, error: 'Too many reactions.' };
+        await env.DB.prepare('UPDATE chat_messages SET reactions = ? WHERE id = ?').bind(JSON.stringify(rx), m.id).run();
+      }
+      const row = await env.DB.prepare('SELECT * FROM chat_messages WHERE id = ?').bind(m.id).first();
+      if (name === 'chatDelete') {
+        const last = await env.DB.prepare('SELECT * FROM chat_messages WHERE conversation_id = ? AND deleted_date IS NULL ORDER BY created_date DESC LIMIT 1').bind(m.conversation_id).first();
+        await env.DB.prepare('UPDATE chat_conversations SET last_preview = ? WHERE id = ?').bind(last ? chatPreview(last.body, chatJson(last.attachments, [])) : 'Message deleted', m.conversation_id).run();
+      }
+      return { success: true, message: await chatShapeMessage(env, origin, row) };
+    }
+
+    case 'chatTyping': case 'chatMarkRead': {
+      const r = await loadConv(payload?.conversation_id);
+      if (r.error || !r.access.member) return { success: false, error: 'Chat not found.' };
+      const col = name === 'chatTyping' ? 'typing_at' : 'last_read_at';
+      await env.DB.prepare(`UPDATE chat_members SET ${col} = ? WHERE conversation_id = ? AND user_id = ?`).bind(nowISO(), r.conv.id, user.id).run();
+      return { success: true };
+    }
+
+    case 'chatMute': {
+      const r = await loadConv(payload?.conversation_id);
+      if (r.error || !r.access.member) return { success: false, error: 'Chat not found.' };
+      await env.DB.prepare('UPDATE chat_members SET muted = ? WHERE conversation_id = ? AND user_id = ?').bind(payload?.muted ? 1 : 0, r.conv.id, user.id).run();
+      return { success: true, muted: !!payload?.muted };
+    }
+
+    case 'chatLeave': {
+      const r = await loadConv(payload?.conversation_id);
+      if (r.error || !r.access.member) return { success: false, error: 'Chat not found.' };
+      if (r.conv.kind !== 'group') return { success: false, error: 'You can mute a private chat, but not leave it.' };
+      if (admin) return { success: false, error: 'Admins moderate every group. You can mute it instead.' };
+      await env.DB.prepare('UPDATE chat_members SET left_date = ? WHERE conversation_id = ? AND user_id = ?').bind(nowISO(), r.conv.id, user.id).run();
+      // If the last owner leaves, the longest-standing member becomes owner.
+      const left = await chatMembers(env, r.conv.id);
+      if (!left.some((m) => m.role === 'owner')) {
+        const next = left.filter((m) => m.role === 'member').sort((a, b) => a.joined_date.localeCompare(b.joined_date))[0];
+        if (next) await env.DB.prepare(`UPDATE chat_members SET role = 'owner' WHERE conversation_id = ? AND user_id = ?`).bind(r.conv.id, next.user_id).run();
+      }
+      return { success: true };
+    }
+
+    case 'chatUpdateGroup': {
+      const r = await loadConv(payload?.conversation_id);
+      if (r.error) return { success: false, error: r.error };
+      const { conv, members, access } = r;
+      if (conv.kind !== 'group') return { success: false, error: 'Only groups can be changed.' };
+      if (!access.moderate) return { success: false, error: 'Only the group\'s owners and moderators can change it.' };
+      const now = nowISO();
+      if (payload?.name !== undefined) {
+        const n = String(payload.name || '').trim().slice(0, 80);
+        if (!n) return { success: false, error: 'Give the group a name.' };
+        await env.DB.prepare('UPDATE chat_conversations SET name = ?, updated_date = ? WHERE id = ?').bind(n, now, conv.id).run();
+      }
+      const add = [...new Set(Array.isArray(payload?.add_ids) ? payload.add_ids : [])].filter((x) => x && !members.some((m) => m.user_id === x));
+      if (members.length + add.length > CHAT_MAX_GROUP) return { success: false, error: `Groups can have up to ${CHAT_MAX_GROUP} people.` };
+      for (const id of add) { const p = await chatAddProblem(env, user, id); if (p) return { success: false, error: p }; }
+      for (const id of add) await chatAddMember(env, conv.id, id, 'member');
+      const adminIds = await chatAdminIds(env);
+      for (const id of (Array.isArray(payload?.remove_ids) ? payload.remove_ids : [])) {
+        if (adminIds.includes(id)) return { success: false, error: 'Admins moderate every group and can\'t be removed.' };
+        await env.DB.prepare('UPDATE chat_members SET left_date = ? WHERE conversation_id = ? AND user_id = ?').bind(now, conv.id, id).run();
+      }
+      if (payload?.set_role?.user_id && ['owner', 'member'].includes(payload.set_role.role)) {
+        if (adminIds.includes(payload.set_role.user_id)) return { success: false, error: 'Admins are always moderators.' };
+        await env.DB.prepare('UPDATE chat_members SET role = ? WHERE conversation_id = ? AND user_id = ? AND left_date IS NULL').bind(payload.set_role.role, conv.id, payload.set_role.user_id).run();
+      }
+      return { success: true };
+    }
+
+    case 'chatSettings': {
+      if (payload?.member_dms !== undefined) {
+        const row = await env.DB.prepare('SELECT data FROM users WHERE id = ?').bind(user.id).first();
+        const d = chatJson(row?.data, {});
+        d.chat_member_dms = !!payload.member_dms;
+        await env.DB.prepare('UPDATE users SET data = ?, updated_date = ? WHERE id = ?').bind(JSON.stringify(d), nowISO(), user.id).run();
+      }
+      if (payload?.block?.user_id) {
+        const id = payload.block.user_id;
+        if (id === user.id) return { success: false, error: 'You can\'t block yourself.' };
+        if (payload.block.blocked) {
+          const t = (await chatUsers(env, [id])).get(id);
+          if (!t) return { success: false, error: 'Person not found.' };
+          if (t.staff) return { success: false, error: 'You can mute a chat with staff, but not block them.' };
+          await env.DB.prepare('INSERT OR IGNORE INTO chat_blocks (blocker_id, blocked_id, created_date) VALUES (?,?,?)').bind(user.id, id, nowISO()).run();
+        } else {
+          await env.DB.prepare('DELETE FROM chat_blocks WHERE blocker_id = ? AND blocked_id = ?').bind(user.id, id).run();
+        }
+      }
+      const row = await env.DB.prepare('SELECT data FROM users WHERE id = ?').bind(user.id).first();
+      const { results: blocks } = await env.DB.prepare('SELECT blocked_id FROM chat_blocks WHERE blocker_id = ?').bind(user.id).all();
+      const names = await chatUsers(env, blocks.map((b) => b.blocked_id));
+      return { success: true, member_dms: chatJson(row?.data, {}).chat_member_dms !== false, blocked: blocks.map((b) => ({ id: b.blocked_id, name: names.get(b.blocked_id)?.name || 'Someone' })) };
+    }
+
+    case 'chatReport': {
+      const r = await loadConv(payload?.conversation_id);
+      if (r.error || !r.access.member) return { success: false, error: 'Chat not found.' };
+      const reason = String(payload?.reason || '').trim().slice(0, 1000);
+      const id = uid(); const now = nowISO();
+      await env.DB.prepare('INSERT INTO chat_reports (id, conversation_id, message_id, reporter_id, reason, created_date) VALUES (?,?,?,?,?,?)')
+        .bind(id, r.conv.id, payload?.message_id || null, user.id, reason, now).run();
+      await env.DB.prepare('UPDATE chat_conversations SET reported_at = COALESCE(reported_at, ?) WHERE id = ?').bind(now, r.conv.id).run();
+      await audit(env, { actor: user.email, action: 'chat_report', target: 'chat', targetId: r.conv.id, detail: reason.slice(0, 200), request: ctx.request });
+      for (const a of await chatAdminIds(env)) {
+        const notif = { user_id: a, type: 'chat_report', title: 'A chat was reported', message: `${user.full_name || 'A member'} reported a conversation.`, link: `/Messages?c=${r.conv.id}`, read: false };
+        await insertEntity(env, 'Notification', notif, user.email);
+        const p = sendPushToUser(env, a, { title: 'A chat was reported', body: notif.message, url: notif.link });
+        if (env.__waitUntil) env.__waitUntil(p); else await p;
+      }
+      return { success: true };
+    }
+
+    case 'chatReports': case 'chatResolveReport': {
+      if (!admin) return { success: false, error: 'Only an admin can see reports.' };
+      if (name === 'chatResolveReport') {
+        await env.DB.prepare(`UPDATE chat_reports SET status = 'resolved', resolved_by = ?, resolved_date = ? WHERE id = ?`).bind(user.id, nowISO(), payload?.id || '').run();
+        await audit(env, { actor: user.email, action: 'chat_report_resolved', target: 'chat_report', targetId: payload?.id, request: ctx.request });
+      }
+      const { results } = await env.DB.prepare(`SELECT r.*, c.kind, c.name FROM chat_reports r JOIN chat_conversations c ON c.id = r.conversation_id ORDER BY (r.status = 'open') DESC, r.created_date DESC LIMIT 100`).all();
+      const people = await chatUsers(env, results.map((x) => x.reporter_id));
+      return { success: true, reports: results.map((x) => ({ id: x.id, conversation_id: x.conversation_id, message_id: x.message_id, kind: x.kind, name: x.name, reason: x.reason, status: x.status, created_date: x.created_date, reporter: people.get(x.reporter_id)?.name || 'Someone' })) };
+    }
+  }
+  return { __unimplemented: true };
+}
+
+// HTTP: POST /api/chat/upload (multipart: file, conversation_id), GET /api/chat/media/<key>?e=&s=
+async function handleChatRoute(request, env, url, segs, method) {
+  await ensureChatSchema(env);
+  if (segs[1] === 'upload' && method === 'POST') {
+    const user = await currentUser(request, env);
+    if (!user) return err('Authentication required.', 401);
+    if (!env.FILES) return err('File storage isn\'t set up.', 503);
+    const form = await request.formData().catch(() => null);
+    const file = form?.get('file');
+    const convId = String(form?.get('conversation_id') || '');
+    if (!file || typeof file === 'string') return err('No file provided.', 400);
+    const conv = await chatConversation(env, convId);
+    const access = await chatAccess(env, user, conv);
+    if (!access.read || !access.post) return err('Chat not found.', 404);
+    const type = String(file.type || '').toLowerCase().split(';')[0];
+    const kind = chatKindOf(type);
+    if (!kind) return err('Send photos, videos or voice messages.', 400);
+    if (file.size > CHAT_MEDIA[kind].max) return err(kind === 'video' ? 'Videos can be up to 100 MB (about 2 minutes).' : `That file is too big (max ${Math.round(CHAT_MEDIA[kind].max / 1048576)} MB).`, 413);
+    const ext = (type.split('/')[1] || 'bin').replace(/[^a-z0-9]/g, '').slice(0, 8) || 'bin';
+    const key = `chat/${conv.id}/${uid()}.${ext}`;
+    await env.FILES.put(key, file.stream(), { httpMetadata: { contentType: type }, customMetadata: { uploader: user.id } });
+    return json({ success: true, key, kind, type, size: file.size });
+  }
+  if (segs[1] === 'media' && (method === 'GET' || method === 'HEAD')) {
+    const key = segs.slice(2).map(decodeURIComponent).join('/');
+    const exp = Number(url.searchParams.get('e') || 0);
+    const sig = url.searchParams.get('s') || '';
+    if (!key.startsWith('chat/') || key.includes('..') || !exp || exp < Date.now() / 1000) return err('This link has expired. Reopen the chat.', 403);
+    const want = await chatSign(env, key, exp);
+    const wa = enc.encode(want), sa = enc.encode(sig);
+    let diff = wa.length ^ sa.length;
+    for (let i = 0; i < Math.min(wa.length, sa.length); i++) diff |= wa[i] ^ sa[i];
+    if (diff) return err('This link has expired. Reopen the chat.', 403);
+    if (!env.FILES) return err('Not found.', 404);
+    const rangeHeader = request.headers.get('range');
+    let range;
+    const m = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader || '');
+    if (m) {
+      const head = await env.FILES.head(key);
+      if (!head) return err('Not found.', 404);
+      const start = m[1] === '' ? Math.max(0, head.size - Number(m[2])) : Number(m[1]);
+      const end = m[1] === '' ? head.size - 1 : (m[2] === '' ? head.size - 1 : Math.min(Number(m[2]), head.size - 1));
+      if (start > end || start >= head.size) return new Response(null, { status: 416, headers: { 'content-range': `bytes */${head.size}` } });
+      range = { offset: start, length: end - start + 1, total: head.size };
+    }
+    const obj = await env.FILES.get(key, range ? { range: { offset: range.offset, length: range.length } } : undefined);
+    if (!obj) return err('Not found.', 404);
+    const headers = new Headers();
+    obj.writeHttpMetadata(headers);
+    const type = (headers.get('content-type') || '').toLowerCase();
+    if (!chatKindOf(type)) { headers.set('content-type', 'application/octet-stream'); headers.set('content-disposition', 'attachment'); }
+    headers.set('accept-ranges', 'bytes');
+    headers.set('cache-control', 'private, max-age=3600');
+    headers.set('x-content-type-options', 'nosniff');
+    headers.set('content-security-policy', "default-src 'none'; img-src 'self'; media-src 'self'; style-src 'unsafe-inline'; sandbox");
+    if (range) {
+      headers.set('content-range', `bytes ${range.offset}-${range.offset + range.length - 1}/${range.total}`);
+      headers.set('content-length', String(range.length));
+      return new Response(method === 'HEAD' ? null : obj.body, { status: 206, headers });
+    }
+    headers.set('content-length', String(obj.size));
+    return new Response(method === 'HEAD' ? null : obj.body, { headers });
+  }
+  return err('Not found.', 404);
+}
+// ===== end Messaging =====
+
 async function runFunction(name, payload, ctx) {
   const { env, user, url } = ctx;
   switch (name) {
@@ -5357,7 +6050,7 @@ async function runFunction(name, payload, ctx) {
       const [logs, progress, messages] = await Promise.all([
         listEntities(env, 'WorkoutLog', { filter: { trainer_id: user.id }, user }),
         listEntities(env, 'ProgressLog', { filter: { trainer_id: user.id }, user }),
-        listEntities(env, 'Message', { filter: { receiver_id: user.id, read: false }, user }),
+        ensureChatSchema(env).then(() => chatUnreadCount(env, user.id)).then((n) => ({ length: n })),
       ]);
       const roster = clients.slice(0, 25).map((c) => {
         const cLogs = logs.filter((l) => l.client_id === c.id && (l.date || '') >= since);
@@ -6204,6 +6897,13 @@ async function runFunction(name, payload, ctx) {
     case 'publishSchedule': case 'timeOffInbox': case 'decideTimeOff':
       return runScheduleBoardFunction(name, payload, ctx);
     // ===== end Scheduling: BOARD (cases) =====
+    // ===== Messaging (cases) =====
+    case 'chatUnread': case 'chatInbox': case 'chatPeople': case 'chatOpenDirect': case 'chatSendDirect': case 'chatCreateGroup':
+    case 'chatMessages': case 'chatSend': case 'chatEdit': case 'chatDelete': case 'chatReact': case 'chatTyping': case 'chatMarkRead':
+    case 'chatMute': case 'chatLeave': case 'chatUpdateGroup': case 'chatSettings': case 'chatReport': case 'chatReports': case 'chatResolveReport':
+      return runChatFunction(name, payload, ctx);
+    // ===== end Messaging (cases) =====
+
     // ===== Scheduling: REMIND (cases) =====
     case 'getReminderPrefs': case 'saveReminderPrefs': case 'calendarFeedLink': case 'resetCalendarFeed':
       return runScheduleRemindFunction(name, payload, ctx);
@@ -8741,6 +9441,9 @@ export async function onRequest(context) {
       return err('Method not allowed.', 405);
     }
 
+    /* ---- messaging uploads and media ---- */
+    if (segs[0] === 'chat') return handleChatRoute(request, env, url, segs, method);
+
     /* ---- integrations ---- */
     if (segs[0] === 'integrations') {
       const user = await currentUser(request, env);
@@ -8954,6 +9657,7 @@ export async function onRequest(context) {
     if (segs[0] === 'files' || url.pathname.startsWith('/files/')) {
       if (!env.FILES) return err('File storage not configured.', 404);
       const key = url.pathname.replace(/^\/(api\/)?files\//, '');
+      if (key.startsWith('chat/') || key.includes('..')) return err('Not found.', 404); // Messaging: chat media only via signed links
       const obj = await env.FILES.get(key);
       if (!obj) return err('Not found.', 404);
       const headers = new Headers();

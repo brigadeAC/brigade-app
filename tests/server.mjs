@@ -17,9 +17,10 @@ const freePort = () => new Promise((resolve, reject) => {
   srv.listen(0, '127.0.0.1', () => { const { port } = srv.address(); srv.close(() => resolve(port)); });
 });
 
-// startServer(port?, { vars }?) — vars are extra env values for the API, e.g.
+// startServer(port?, { vars, r2 }?) — r2: true gives the API a local file store (env.FILES).
+// vars are extra env values for the API, e.g.
 // { STRIPE_SECRET_KEY: 'sk_test_fake', STRIPE_WEBHOOK_SECRET: 'whsec_fake', STRIPE_API_BASE: fake.url }.
-export async function startServer(port, { vars = {} } = {}) {
+export async function startServer(port, { vars = {}, r2 = false } = {}) {
   port = port || Number(process.env.TEST_PORT) || await freePort();
   const dir = mkdtempSync(path.join(tmpdir(), 'brigade-test-'));
   mkdirSync(path.join(dir, 'dist'));
@@ -29,6 +30,7 @@ export async function startServer(port, { vars = {} } = {}) {
   writeFileSync(path.join(dir, 'wrangler.jsonc'), JSON.stringify({
     name: 'brigade-test', compatibility_date: flags[1], compatibility_flags: ['nodejs_compat'], pages_build_output_dir: './dist',
     d1_databases: [{ binding: 'DB', database_name: 'brigade-test', database_id: '00000000-0000-0000-0000-000000000000' }],
+    ...(r2 ? { r2_buckets: [{ binding: 'FILES', bucket_name: 'brigade-test-files' }] } : {}),
   }));
   writeFileSync(path.join(dir, '.dev.vars'), `AUTH_SECRET=test-secret\nADMIN_EMAILS=${ADMIN.email}, second.admin@example.test\nCRON_SECRET=${CRON_SECRET}\n${Object.entries(vars).map(([k, v]) => `${k}=${v}\n`).join('')}`);
   const child = spawn(path.join(ROOT, 'node_modules', '.bin', 'wrangler'),

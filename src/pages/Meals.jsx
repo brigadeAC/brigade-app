@@ -197,7 +197,6 @@ export default function Meals() {
       return;
     }
 
-    const user = await base44.auth.me();
     
     // Format meal plan details
     let messageContent = `📋 **${plan.name}**\n\n`;
@@ -234,18 +233,7 @@ export default function Meals() {
       });
     }
 
-    const conversationId = [user.id, client.user_id].sort().join('-');
-    
-    await base44.entities.Message.create({
-      conversation_id: conversationId,
-      sender_id: user.id,
-      sender_name: user.full_name,
-      receiver_id: client.user_id,
-      receiver_name: client.full_name,
-      content: messageContent,
-      read: false,
-      timestamp: new Date().toISOString()
-    });
+    await base44.functions.invoke('chatSendDirect', { to_user_id: client.user_id, client_id: client.id, text: messageContent });
 
     await base44.entities.Notification.create({
       user_id: client.user_id,

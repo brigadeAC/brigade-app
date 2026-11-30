@@ -1,608 +1,278 @@
-import React, { useState, useEffect, useRef } from "react";
+// Messaging: everyone's inbox. Private chats and groups, with photos, videos and voice notes.
+// Admins can also open any staff member's inbox (read only) and see reported chats.
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { base44 } from "@/api/base44Client";
-import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useSearchParams } from "react-router-dom";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
-import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
-import { MessageCircle, Send, Search, Image, Loader2, X, ArrowLeft, Video, CalendarPlus, Trash2 } from "lucide-react";
+import { Badge } from "@/components/ui/badge";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { MessageCircle, Search, ArrowLeft, Plus, Settings, Users, Info, Flag, BellOff, Eye, Video, CalendarPlus, Loader2 } from "lucide-react";
+import { toast } from "sonner";
+import { cn } from "@/lib/utils";
+import { todayKey } from "@/lib/programs";
+import ChatThread from "@/components/chat/ChatThread";
+import ChatComposer from "@/components/chat/ChatComposer";
+import { NewChatDialog, ChatInfoSheet, ChatSettingsDialog, ReportsDialog, ReportDialog } from "@/components/chat/ChatDialogs";
 import ScheduleVideoModal from "@/components/video/ScheduleVideoModal";
 import VideoCallRoom from "@/components/video/VideoCallRoom";
-import { cn } from "@/lib/utils";
-import { Link } from "react-router-dom";
-import { createPageUrl } from "@/utils";
-import { todayKey } from "@/lib/programs";
 
-const safeDateParse = (d) => {
-  if (!d) return new Date();
-  let str = d;
-  if (typeof str === 'string') {
-    str = str.replace(' ', 'T');
-    if (!str.endsWith('Z') && !str.includes('+') && str.length > 10) str += 'Z';
-  }
-  const parsed = new Date(str);
-  return isNaN(parsed.getTime()) ? new Date() : parsed;
+const call = async (name, payload) => (await base44.functions.invoke(name, payload)).data;
+const initials = (n) => (n || "?").split(" ").map((x) => x[0]).slice(0, 2).join("").toUpperCase();
+const shortTime = (iso) => {
+  if (!iso) return "";
+  const d = new Date(iso); const now = new Date();
+  if (d.toDateString() === now.toDateString()) return d.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
+  if (now - d < 6 * 86400000) return d.toLocaleDateString(undefined, { weekday: "short" });
+  return d.toLocaleDateString(undefined, { month: "short", day: "numeric" });
 };
 
+function mergeMessages(list, incoming, changed) {
+  const byId = new Map(list.map((m) => [m.id, m]));
+  for (const m of [...(changed || []), ...(incoming || [])]) byId.set(m.id, m);
+  return [...byId.values()].sort((a, b) => a.created_date.localeCompare(b.created_date));
+}
+
 export default function Messages() {
-  const [user, setUser] = useState(null);
-  const [selectedConversation, setSelectedConversation] = useState(null);
-  const [messageContent, setMessageContent] = useState("");
-  const [searchQuery, setSearchQuery] = useState("");
-  const [clientProfile, setClientProfile] = useState(null);
-  const [attachedMedia, setAttachedMedia] = useState([]);
-  const [isUploadingMedia, setIsUploadingMedia] = useState(false);
-  const [scheduleModalOpen, setScheduleModalOpen] = useState(false);
-  const [videoCallOpen, setVideoCallOpen] = useState(false);
-  const [activeRoomId, setActiveRoomId] = useState(null);
+  const [params, setParams] = useSearchParams();
+  const selected = params.get("c");
+  const [asUser, setAsUser] = useState("me");
+  const [q, setQ] = useState("");
+  const [newOpen, setNewOpen] = useState(false);
+  const [infoOpen, setInfoOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [reportsOpen, setReportsOpen] = useState(false);
+  const [reportMsg, setReportMsg] = useState(null);
+  const qc = useQueryClient();
 
-  const messagesEndRef = useRef(null);
-  const fileInputRef = useRef(null);
-  const queryClient = useQueryClient();
+  const select = useCallback((id) => {
+    const next = new URLSearchParams(params);
+    if (id) next.set("c", id); else next.delete("c");
+    setParams(next, { replace: false });
+  }, [params, setParams]);
 
+  const inboxQ = useQuery({
+    queryKey: ["chatInbox", asUser],
+    queryFn: () => call("chatInbox", asUser === "me" ? {} : { as_user_id: asUser }),
+    refetchInterval: 10000,
+  });
+  const inbox = inboxQ.data;
+  const me = inbox?.me;
+  const conversations = useMemo(() => (inbox?.conversations || []).filter((c) => !q || c.name.toLowerCase().includes(q.toLowerCase()) || c.members.some((m) => m.name.toLowerCase().includes(q.toLowerCase()))), [inbox, q]);
+
+  // ---- the open chat ----
+  const [thread, setThread] = useState(null);
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  const threadRef = useRef(null);
+  threadRef.current = thread;
+  const load = useCallback(async (id) => {
+    const r = await call("chatMessages", { conversation_id: id });
+    if (!r.success) { toast.error(r.error || "Couldn't open that chat."); select(null); return; }
+    setThread({ ...r, since: r.server_time });
+    qc.invalidateQueries({ queryKey: ["unreadMessages"] });
+    qc.invalidateQueries({ queryKey: ["chatInbox"] });
+  }, [qc, select]);
+  useEffect(() => { setThread(null); if (selected) load(selected); }, [selected, load]);
+
+  // Poll for new messages, edits, reactions and typing while a chat is open.
   useEffect(() => {
-    const loadUser = async () => {
-      const userData = await base44.auth.me();
-      setUser(userData);
-      const clients = await base44.entities.Client.filter({ email: userData.email });
-      if (clients.length > 0) {
-        setClientProfile(clients[0]);
-        if (clients[0].trainer_id) {
-          const conversationId = [userData.id, clients[0].trainer_id].sort().join("-");
-          setSelectedConversation(conversationId);
-        }
-      }
+    if (!selected) return undefined;
+    let stop = false;
+    const tick = async () => {
+      const t = threadRef.current;
+      if (!t || t.conversation.id !== selected || document.hidden) return;
+      const last = t.messages.at(-1)?.created_date || "0";
+      const r = await call("chatMessages", { conversation_id: selected, after: last, since_change: t.since, mark_read: !t.viewer });
+      if (stop || !r.success) return;
+      setThread((cur) => (cur && cur.conversation.id === selected ? {
+        ...cur, ...r, messages: mergeMessages(cur.messages, r.messages, r.changed), has_more: cur.has_more, since: r.server_time,
+      } : cur));
+      if (r.messages.length) { qc.invalidateQueries({ queryKey: ["unreadMessages"] }); qc.invalidateQueries({ queryKey: ["chatInbox"] }); }
     };
-    loadUser();
-  }, []);
+    const t = setInterval(tick, 3000);
+    return () => { stop = true; clearInterval(t); };
+  }, [selected, qc]);
 
-  const { data: clients = [] } = useQuery({
-    queryKey: ["clients", user?.id],
-    queryFn: async () => (await base44.entities.Client.list()).filter((c) => !c.account_deleted),
-    enabled: !!user && !clientProfile,
-  });
-
-  const { data: trainers = [] } = useQuery({
-    queryKey: ["all-trainers", user?.id],
-    queryFn: async () => {
-      if (!user?.id || clientProfile) return [];
-      const allUsers = await base44.entities.User.list();
-      return allUsers.filter(u => u.id !== user.id && (u.role === 'trainer' || u.role === 'admin'));
-    },
-    enabled: !!user && !clientProfile,
-  });
-
-  // A client's own trainer, so a brand-new conversation shows the trainer's
-  // name before any message exists (the trainers list above is coach-only).
-  const { data: myTrainer } = useQuery({
-    queryKey: ["my-trainer", clientProfile?.trainer_id],
-    queryFn: async () => {
-      const res = await base44.functions.invoke('getUserById', { userId: clientProfile.trainer_id });
-      return res.data?.user || null;
-    },
-    enabled: !!clientProfile?.trainer_id,
-  });
-
-  const { data: otherClients = [] } = useQuery({
-    queryKey: ["other-clients", clientProfile?.trainer_id],
-    queryFn: async () => {
-      if (!clientProfile?.trainer_id) return [];
-      const allClients = await base44.entities.Client.filter({ trainer_id: clientProfile.trainer_id });
-      return allClients.filter(c => c.user_id !== user?.id);
-    },
-    enabled: !!clientProfile?.trainer_id,
-  });
-
-  const { data: messages = [] } = useQuery({
-    queryKey: ["messages", selectedConversation],
-    queryFn: () => base44.entities.Message.filter({ conversation_id: selectedConversation }, "-created_date"),
-    enabled: !!selectedConversation,
-    refetchInterval: 15000, // near-live: pull new messages every 15s while a chat is open
-  });
-
-  useEffect(() => {
-    if (!selectedConversation) return;
-    const unsubscribe = base44.entities.Message.subscribe((event) => {
-      if (event.type === "create" && event.data.conversation_id === selectedConversation) {
-        queryClient.invalidateQueries({ queryKey: ["messages", selectedConversation] });
-        queryClient.invalidateQueries({ queryKey: ["conversations"] });
-      }
-    });
-    return unsubscribe;
-  }, [selectedConversation, queryClient]);
-
-  const { data: allMessages = [] } = useQuery({
-    queryKey: ["conversations", user?.id],
-    queryFn: async () => {
-      if (!user?.id) return [];
-      const msgs = await base44.entities.Message.list("-created_date", 1000);
-      return msgs.filter(m => m.sender_id === user.id || m.receiver_id === user.id);
-    },
-    enabled: !!user,
-  });
-
-  const conversations = React.useMemo(() => {
-    const convMap = new Map();
-    allMessages.forEach(msg => {
-      if (!convMap.has(msg.conversation_id)) {
-        convMap.set(msg.conversation_id, {
-          id: msg.conversation_id,
-          otherUserId: msg.sender_id === user?.id ? msg.receiver_id : msg.sender_id,
-          otherUserName: msg.sender_id === user?.id ? msg.receiver_name : msg.sender_name,
-          lastMessage: msg.content,
-          lastMessageTime: msg.created_date,
-          unreadCount: 0
-        });
-      }
-      if (!msg.read && msg.receiver_id === user?.id) {
-        convMap.get(msg.conversation_id).unreadCount++;
-      }
-    });
-    return Array.from(convMap.values()).sort((a, b) => safeDateParse(b.lastMessageTime) - safeDateParse(a.lastMessageTime));
-  }, [allMessages, user]);
-
-  const markAsReadMutation = useMutation({
-    mutationFn: async (ids) => {
-      await Promise.all(ids.map(id => base44.entities.Message.update(id, { read: true })));
-      // Reading the thread also clears its "New message" bell notifications.
-      try {
-        const notes = await base44.entities.Notification.filter({ user_id: user.id, type: 'message' });
-        await Promise.all(notes.filter(n => !n.read).map(n => base44.entities.Notification.update(n.id, { read: true })));
-      } catch { /* the bell can still be cleared by hand */ }
-    },
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["messages", selectedConversation] });
-      queryClient.invalidateQueries({ queryKey: ["conversations"] });
-      queryClient.invalidateQueries({ queryKey: ["notifications"] });
-      queryClient.invalidateQueries({ queryKey: ["unreadMessages"] });
-    },
-  });
-
-  useEffect(() => {
-    if (messages.length > 0 && user) {
-      const unread = messages.filter(m => !m.read && m.receiver_id === user.id).map(m => m.id);
-      if (unread.length > 0) markAsReadMutation.mutate(unread);
-    }
-  }, [messages, user]);
-
-  const sendMessageMutation = useMutation({
-    mutationFn: async (data) => {
-      const message = await base44.entities.Message.create(data);
-      try {
-        await base44.entities.Notification.create({
-          user_id: data.receiver_id, type: 'message', title: 'New message',
-          message: `${data.sender_name}: ${data.content.substring(0, 50)}${data.content.length > 50 ? '...' : ''}`,
-          link: '/Messages'
-        });
-      } catch {}
-      return message;
-    },
-    onMutate: async (newMessage) => {
-      await queryClient.cancelQueries({ queryKey: ["messages", selectedConversation] });
-      const previousMessages = queryClient.getQueryData(["messages", selectedConversation]);
-      queryClient.setQueryData(["messages", selectedConversation], (old) => {
-        return [{ id: `temp-${Date.now()}`, ...newMessage, created_date: new Date().toISOString() }, ...(old || [])];
-      });
-      setMessageContent("");
-      setAttachedMedia([]);
-      return { previousMessages };
-    },
-    onError: (err, newMsg, context) => {
-      queryClient.setQueryData(["messages", selectedConversation], context.previousMessages);
-    },
-    onSettled: () => {
-      queryClient.invalidateQueries({ queryKey: ["messages", selectedConversation] });
-      queryClient.invalidateQueries({ queryKey: ["conversations"] });
-    },
-  });
-
-  const handleMediaUpload = async (e) => {
-    const files = e.target.files;
-    if (!files) return;
-    setIsUploadingMedia(true);
-    try {
-      const newMedia = [];
-      for (let i = 0; i < files.length; i++) {
-        const file = files[i];
-        const { data } = await base44.integrations.Core.UploadFile({ file });
-        newMedia.push({ url: data.file_url, name: file.name, type: file.type.startsWith('image/') ? 'image' : 'video' });
-      }
-      setAttachedMedia([...attachedMedia, ...newMedia]);
-    } finally {
-      setIsUploadingMedia(false);
-    }
+  const loadOlder = async () => {
+    if (!thread?.messages.length) return;
+    setLoadingOlder(true);
+    const r = await call("chatMessages", { conversation_id: thread.conversation.id, before: thread.messages[0].created_date, mark_read: false });
+    setLoadingOlder(false);
+    if (r.success) setThread((cur) => ({ ...cur, messages: mergeMessages(cur.messages, r.messages), has_more: r.has_more }));
+  };
+  const onSend = async (text, attachments) => {
+    const r = await call("chatSend", { conversation_id: thread.conversation.id, text, attachments });
+    if (!r.success) { toast.error(r.error || "Couldn't send."); return false; }
+    setThread((cur) => ({ ...cur, messages: mergeMessages(cur.messages, [r.message]) }));
+    qc.invalidateQueries({ queryKey: ["chatInbox"] });
+    return true;
+  };
+  const patch = async (name, payload) => {
+    const r = await call(name, payload);
+    if (!r.success) { toast.error(r.error || "That didn't work."); return false; }
+    setThread((cur) => ({ ...cur, messages: mergeMessages(cur.messages, [r.message]) }));
+    return true;
   };
 
-  const getConversationInfo = () => {
-    if (!selectedConversation) return null;
-    const existing = conversations.find(c => c.id === selectedConversation);
-    if (existing) return existing;
-    const allPeople = [...clients, ...otherClients, ...trainers, ...(myTrainer ? [myTrainer] : []), ...allPlatformClients];
-    const person = allPeople.find(p => [user.id, p.user_id || p.id].sort().join("-") === selectedConversation);
-    if (person) return { id: selectedConversation, otherUserId: person.user_id || person.id, otherUserName: person.full_name, lastMessage: "", lastMessageTime: new Date().toISOString(), unreadCount: 0 };
-    return null;
-  };
-
-  const { data: upcomingVideoSessions = [] } = useQuery({
-    queryKey: ["upcomingVideoSessions", selectedConversation],
-    queryFn: async () => {
-      if (!selectedConversation || !user) return [];
-      const convInfo = getConversationInfo();
-      if (!convInfo) return [];
-      const isClient = !!clientProfile;
-      let clientId;
-      if (isClient) {
-        clientId = clientProfile.id;
-      } else {
-        const client = clients.find(c => c.user_id === convInfo.otherUserId || c.id === convInfo.otherUserId);
-        if (!client) return [];
-        clientId = client.id;
-      }
-      const trainerId = isClient ? convInfo.otherUserId : user.id;
-      const sessions = await base44.entities.Session.filter({
-        client_id: clientId, trainer_id: trainerId, type: "video_call", status: "scheduled"
-      });
-      return sessions.filter(s => {
-        return String(s.date || "").slice(0, 10) >= todayKey();
-      }).sort((a, b) => String(a.date).localeCompare(String(b.date)));
-    },
-    enabled: !!selectedConversation && !!user,
+  // ---- video calls for personal training chats (staff <-> member) ----
+  const conv = thread?.conversation;
+  const ptPair = conv?.kind === "dm" && me && !thread.viewer && (me.staff !== conv.other_is_staff);
+  const { data: video } = useQuery({
+    queryKey: ["chatVideo", conv?.id, me?.id],
+    enabled: !!ptPair,
     refetchInterval: 60000,
+    queryFn: async () => {
+      const memberId = me.staff ? conv.other_id : me.id;
+      const staffId = me.staff ? me.id : conv.other_id;
+      const clients = await base44.entities.Client.filter({ user_id: memberId });
+      const client = clients[0];
+      if (!client) return { client: null, upcoming: [] };
+      const sessions = await base44.entities.Session.filter({ client_id: client.id, trainer_id: staffId, type: "video_call", status: "scheduled" });
+      return { client, upcoming: sessions.filter((s) => String(s.date || "").slice(0, 10) >= todayKey()).sort((a, b) => String(a.date).localeCompare(String(b.date))) };
+    },
   });
+  const [scheduleOpen, setScheduleOpen] = useState(false);
+  const [room, setRoom] = useState(null);
+  const videoBlock = ptPair && video ? (
+    <div className="space-y-2">
+      {video.upcoming?.[0] && (
+        <Button className="w-full" onClick={() => setRoom(video.upcoming[0].video_room_id)}><Video className="w-4 h-4 mr-2" />Join video call ({video.upcoming[0].date} {video.upcoming[0].start_time})</Button>
+      )}
+      {me.staff && video.client && <Button variant="outline" className="w-full" onClick={() => setScheduleOpen(true)}><CalendarPlus className="w-4 h-4 mr-2" />Schedule a video call</Button>}
+    </div>
+  ) : null;
 
-  const handleJoinCall = (roomId) => {
-    setActiveRoomId(roomId);
-    setVideoCallOpen(true);
-  };
-
-  const handleSendMessage = (e) => {
-    e.preventDefault();
-    if (!messageContent.trim() && attachedMedia.length === 0) return;
-    if (!selectedConversation || !user) return;
-    const convInfo = getConversationInfo();
-    let receiverId = convInfo?.otherUserId;
-    let receiverName = convInfo?.otherUserName;
-    if (!receiverId && selectedConversation) {
-      const ids = selectedConversation.split("-");
-      receiverId = ids.find(id => id !== user.id);
-      if (!receiverName) {
-        const client = [...clients, ...otherClients].find(c => (c.user_id || c.id) === receiverId);
-        const trainer = trainers.find(t => t.id === receiverId);
-        receiverName = client?.full_name || trainer?.full_name || "User";
-      }
-    }
-    if (!receiverId) return;
-    sendMessageMutation.mutate({
-      conversation_id: selectedConversation, sender_id: user.id,
-      sender_name: clientProfile ? clientProfile.full_name : user.full_name,
-      receiver_id: receiverId, receiver_name: receiverName,
-      content: messageContent.trim(), media_urls: attachedMedia.map(m => m.url),
-      timestamp: new Date().toISOString(), read: false
-    });
-  };
-
-  const startConversation = (person) => {
-    const otherUserId = person.user_id || person.id;
-    setSelectedConversation([user.id, otherUserId].sort().join("-"));
-  };
-
-  useEffect(() => { messagesEndRef.current?.scrollIntoView({ behavior: "smooth" }); }, [messages]);
-
-  const filteredClients = clients.filter(c => c.full_name.toLowerCase().includes(searchQuery.toLowerCase()));
-  const filteredTrainers = trainers.filter(t => t.full_name?.toLowerCase().includes(searchQuery.toLowerCase()));
-  const filteredOtherClients = otherClients.filter(c => c.full_name.toLowerCase().includes(searchQuery.toLowerCase()));
-  const selectedClient = selectedConversation ? (conversations.find(c => c.id === selectedConversation) || getConversationInfo()) : null;
-
-  const sidebarBg = { background: 'hsl(var(--card))', border: '1px solid hsl(var(--border))' };
-  const chatBg = { background: 'hsl(var(--card))', border: '1px solid hsl(var(--border))' };
+  const viewingName = inbox?.viewing?.name;
+  const showList = !selected;
 
   return (
     <div className="h-[calc(100dvh-120px)] sm:h-[calc(100dvh-140px)] lg:h-[calc(100vh-8rem)] flex gap-4">
-      {/* Sidebar */}
-      <div className={cn(
-        "flex-shrink-0 flex flex-col rounded-2xl overflow-hidden transition-all",
-        selectedConversation ? "hidden lg:flex lg:w-72" : "w-full lg:w-72"
-      )} style={sidebarBg}>
-        <div className="p-4" style={{ borderBottom: '1px solid hsl(var(--border))' }}>
-          <div className="flex items-center gap-2 mb-3">
-            <div className="w-8 h-8 rounded-lg flex items-center justify-center" style={{ background: 'rgba(75,145,221,0.12)', border: '1px solid rgba(75,145,221,0.2)' }}>
-              <MessageCircle className="w-4 h-4 text-primary" />
-            </div>
-            <h2 className="font-bold text-foreground">Messages</h2>
+      {/* Inbox */}
+      <div className={cn("w-full lg:w-80 xl:w-96 shrink-0 flex flex-col rounded-2xl border border-border bg-card overflow-hidden", !showList && "hidden lg:flex")}>
+        <div className="p-3 border-b border-border space-y-2">
+          <div className="flex items-center gap-2">
+            <h1 className="text-lg font-bold flex-1">Messages</h1>
+            {me?.admin && (
+              <Button size="icon" variant="ghost" onClick={() => setReportsOpen(true)} aria-label="Reported chats" className="relative">
+                <Flag className="w-4 h-4" />
+                {inbox?.open_reports > 0 && <span className="absolute -top-0.5 -right-0.5 bg-red-600 text-white text-[10px] rounded-full min-w-4 h-4 px-1 flex items-center justify-center">{inbox.open_reports}</span>}
+              </Button>
+            )}
+            <Button size="icon" variant="ghost" onClick={() => setSettingsOpen(true)} aria-label="Message settings"><Settings className="w-4 h-4" /></Button>
+            {asUser === "me" && <Button size="sm" onClick={() => setNewOpen(true)}><Plus className="w-4 h-4 mr-1" />New</Button>}
           </div>
+          {me?.admin && inbox?.staff?.length > 0 && (
+            <Select value={asUser} onValueChange={(v) => { setAsUser(v); select(null); }}>
+              <SelectTrigger className="h-8 text-xs"><SelectValue /></SelectTrigger>
+              <SelectContent>
+                <SelectItem value="me">My inbox</SelectItem>
+                {inbox.staff.map((s) => <SelectItem key={s.id} value={s.id}>{s.name}&apos;s inbox</SelectItem>)}
+              </SelectContent>
+            </Select>
+          )}
+          {viewingName && <p className="text-[11px] text-muted-foreground flex items-center gap-1"><Eye className="w-3 h-3" />Viewing {viewingName}&apos;s chats. Read only.</p>}
           <div className="relative">
-            <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-600" />
-            <Input placeholder="Search..." value={searchQuery} onChange={(e) => setSearchQuery(e.target.value)}
-              className="pl-9 h-9 text-sm text-foreground placeholder:text-muted-foreground"
-              style={{ background: 'hsl(var(--secondary))', border: '1px solid hsl(var(--border))' }} />
+            <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground" />
+            <Input className="pl-9 h-9" placeholder="Search chats" value={q} onChange={(e) => setQ(e.target.value)} />
           </div>
         </div>
-
         <div className="flex-1 overflow-y-auto">
-          {clientProfile ? (
-            <>
-              {conversations.length > 0 && (
-                <>
-                  <p className="px-4 pt-3 pb-1 text-xs font-semibold tracking-wide text-gray-600 uppercase">Recent</p>
-                  {conversations.map((conv) => (
-                    <button key={conv.id} onClick={() => setSelectedConversation(conv.id)}
-                      className="w-full px-4 py-3 flex items-center gap-3 transition-colors"
-                      style={{ background: selectedConversation === conv.id ? 'rgba(75,145,221,0.08)' : 'transparent', borderLeft: selectedConversation === conv.id ? '2px solid #4B91DD' : '2px solid transparent' }}>
-                      <Avatar className="h-9 w-9 flex-shrink-0">
-                        <AvatarFallback className="text-sm font-bold text-foreground" style={{ background: 'linear-gradient(135deg, #4B91DD, #4B91DD)' }}>
-                          {conv.otherUserName?.[0]?.toUpperCase()}
-                        </AvatarFallback>
-                      </Avatar>
-                      <div className="flex-1 min-w-0 text-left">
-                        <div className="flex items-center justify-between">
-                          <span className="font-semibold text-sm text-foreground truncate">{conv.otherUserName}</span>
-                          {conv.unreadCount > 0 && (
-                            <span className="text-xs rounded-full px-1.5 py-0.5 font-bold text-black ml-2" style={{ background: '#4B91DD' }}>{conv.unreadCount}</span>
-                          )}
-                        </div>
-                        <p className="text-xs text-gray-600 truncate">{conv.lastMessage}</p>
-                      </div>
-                    </button>
-                  ))}
-                </>
-              )}
-
-            </>
-          ) : (
-            <>
-              {conversations.length > 0 && (
-                <>
-                  <p className="px-4 pt-3 pb-1 text-xs font-semibold tracking-wide text-gray-600 uppercase">Recent</p>
-                  {conversations.map((conv) => (
-                    <button key={conv.id} onClick={() => setSelectedConversation(conv.id)}
-                      className="w-full px-4 py-3 flex items-center gap-3 transition-colors"
-                      style={{ background: selectedConversation === conv.id ? 'rgba(75,145,221,0.08)' : 'transparent', borderLeft: selectedConversation === conv.id ? '2px solid #4B91DD' : '2px solid transparent' }}>
-                      <Avatar className="h-9 w-9 flex-shrink-0">
-                        <AvatarFallback className="text-sm font-bold text-black" style={{ background: 'linear-gradient(135deg, #4B91DD, #4B91DD)' }}>
-                          {conv.otherUserName?.[0]?.toUpperCase()}
-                        </AvatarFallback>
-                      </Avatar>
-                      <div className="flex-1 min-w-0 text-left">
-                        <div className="flex items-center justify-between">
-                          <span className="font-semibold text-sm text-foreground truncate">{conv.otherUserName}</span>
-                          {conv.unreadCount > 0 && (
-                            <span className="text-xs rounded-full px-1.5 py-0.5 font-bold text-black ml-2" style={{ background: '#4B91DD' }}>{conv.unreadCount}</span>
-                          )}
-                        </div>
-                        <p className="text-xs text-gray-600 truncate">{conv.lastMessage}</p>
-                      </div>
-                    </button>
-                  ))}
-                </>
-              )}
-              {/* Start a conversation: clients who have joined the app can be
-                  messaged; ones who haven't signed up yet can't receive it. */}
-              <p className="px-4 pt-3 pb-1 text-xs font-semibold tracking-wide text-gray-600 uppercase">Message a client</p>
-              {clients.length === 0 ? (
-                <div className="px-4 py-3 text-sm text-muted-foreground">
-                  No clients yet.{" "}
-                  <Link to={createPageUrl("Clients")} className="text-primary underline">Add a client</Link>{" "}
-                  to message them here.
+          {inboxQ.isLoading ? <div className="p-6 text-center"><Loader2 className="w-5 h-5 animate-spin inline" /></div> :
+            conversations.length === 0 ? (
+              <div className="p-8 text-center text-sm text-muted-foreground space-y-3">
+                <MessageCircle className="w-8 h-8 mx-auto opacity-40" />
+                <p>{q ? "No chats match." : "No messages yet."}</p>
+                {!q && asUser === "me" && <Button size="sm" onClick={() => setNewOpen(true)}>Start a conversation</Button>}
+              </div>
+            ) : conversations.map((c) => (
+              <button key={c.id} onClick={() => select(c.id)} className={cn("w-full text-left flex items-center gap-3 px-3 py-3 border-b border-border/50 hover:bg-muted/60", selected === c.id && "bg-muted")}>
+                <div className={cn("w-10 h-10 rounded-full flex items-center justify-center text-sm font-semibold shrink-0", c.kind === "group" ? "bg-primary/15 text-primary" : "bg-muted")}>
+                  {c.kind === "group" ? <Users className="w-5 h-5" /> : initials(c.name)}
                 </div>
-              ) : filteredClients.length === 0 ? (
-                <p className="px-4 py-3 text-sm text-muted-foreground">No client matches "{searchQuery}".</p>
-              ) : (
-                [...filteredClients].sort((a, b) => Number(!!b.user_id) - Number(!!a.user_id) || a.full_name.localeCompare(b.full_name)).map((c) => (
-                  <button key={c.id} onClick={() => c.user_id && startConversation(c)} disabled={!c.user_id}
-                    title={c.user_id ? `Message ${c.full_name}` : `${c.full_name} hasn't created their app login yet`}
-                    className="w-full px-4 py-3 flex items-center gap-3 hover:bg-accent transition-colors disabled:opacity-50 disabled:hover:bg-transparent disabled:cursor-not-allowed">
-                    <Avatar className="h-9 w-9 flex-shrink-0">
-                      <AvatarImage src={c.avatar_url} />
-                      <AvatarFallback className="text-sm font-bold text-foreground" style={{ background: 'hsl(var(--secondary))' }}>
-                        {c.full_name?.[0]?.toUpperCase()}
-                      </AvatarFallback>
-                    </Avatar>
-                    <div className="flex-1 min-w-0 text-left">
-                      <span className="font-medium text-sm text-foreground block truncate">{c.full_name}</span>
-                      <span className="text-xs text-muted-foreground">{c.user_id ? c.email : "Hasn't joined the app yet"}</span>
-                    </div>
-                  </button>
-                ))
-              )}
-              {filteredTrainers.length > 0 && (
-                <>
-                  <p className="px-4 pt-3 pb-1 text-xs font-semibold tracking-wide text-gray-600 uppercase">Trainers</p>
-                  {filteredTrainers.map((t) => (
-                    <button key={t.id} onClick={() => startConversation(t)}
-                      className="w-full px-4 py-3 flex items-center gap-3 hover:bg-accent transition-colors">
-                      <Avatar className="h-9 w-9 flex-shrink-0">
-                        <AvatarImage src={t.avatar_url} />
-                        <AvatarFallback className="text-sm font-bold text-foreground" style={{ background: 'hsl(var(--secondary))' }}>
-                          {t.full_name?.[0]?.toUpperCase()}
-                        </AvatarFallback>
-                      </Avatar>
-                      <div className="flex-1 min-w-0 text-left">
-                        <span className="font-medium text-sm text-muted-foreground block">{t.full_name}</span>
-                        <span className="text-xs text-gray-600">{t.email}</span>
-                      </div>
-                    </button>
-                  ))}
-                </>
-              )}
-            </>
-          )}
+                <div className="flex-1 min-w-0">
+                  <div className="flex items-center gap-1">
+                    <span className={cn("truncate text-sm", c.unread ? "font-bold" : "font-medium")}>{c.name}</span>
+                    {c.kind === "dm" && c.other_is_staff && <Badge variant="outline" className="text-[9px] px-1 py-0">Staff</Badge>}
+                    {c.muted && <BellOff className="w-3 h-3 text-muted-foreground shrink-0" />}
+                    <span className="ml-auto text-[11px] text-muted-foreground shrink-0">{shortTime(c.last_message_at)}</span>
+                  </div>
+                  <div className="flex items-center gap-1">
+                    <span className={cn("truncate text-xs", c.unread ? "text-foreground" : "text-muted-foreground")}>
+                      {c.last_preview ? `${c.kind === "group" || c.last_sender_name === "You" ? `${c.last_sender_name}: ` : ""}${c.last_preview}` : c.kind === "group" ? `${c.member_count} people` : "No messages yet"}
+                    </span>
+                    {c.unread > 0 && <span className="ml-auto bg-red-600 text-white text-[10px] rounded-full min-w-5 h-5 px-1.5 flex items-center justify-center shrink-0">{c.unread > 99 ? "99+" : c.unread}</span>}
+                  </div>
+                </div>
+              </button>
+            ))}
         </div>
       </div>
 
-      {/* Chat Area */}
-      <div className={cn(
-        "flex-1 flex flex-col rounded-2xl overflow-hidden transition-all",
-        !selectedConversation ? "hidden lg:flex" : "flex"
-      )} style={chatBg}>
-        {selectedConversation ? (
-          <>
-            <div className="p-4 flex items-center gap-3" style={{ borderBottom: '1px solid hsl(var(--border))' }}>
-              <Button variant="ghost" size="icon" className="lg:hidden text-muted-foreground hover:text-foreground mr-1 -ml-2" onClick={() => setSelectedConversation(null)}>
-                <ArrowLeft className="w-5 h-5" />
-              </Button>
-              <Avatar className="h-10 w-10">
-                <AvatarFallback className="font-bold text-foreground" style={{ background: clientProfile ? 'linear-gradient(135deg, #4B91DD, #4B91DD)' : 'linear-gradient(135deg, #4B91DD, #4B91DD)', color: clientProfile ? 'white' : 'black' }}>
-                  {selectedClient?.otherUserName?.[0]?.toUpperCase()}
-                </AvatarFallback>
-              </Avatar>
-              <div className="flex-1">
-                <h3 className="font-bold text-foreground">{selectedClient?.otherUserName}</h3>
-              </div>
-              <div className="flex items-center gap-2">
-                {(!clientProfile && (user?.role === 'trainer' || user?.role === 'admin')) && (
-                  <Button 
-                    onClick={async () => {
-                      if (window.confirm("Are you sure you want to clear this entire conversation? This action cannot be undone.")) {
-                        const msgsToDelete = messages.map(m => m.id);
-                        await Promise.all(msgsToDelete.map(id => base44.entities.Message.delete(id)));
-                        queryClient.invalidateQueries({ queryKey: ["messages", selectedConversation] });
-                        queryClient.invalidateQueries({ queryKey: ["conversations"] });
-                      }
-                    }} 
-                    size="sm" 
-                    variant="ghost" 
-                    className="text-muted-foreground hover:text-red-400 hover:bg-red-400/10 gap-2 text-xs sm:text-sm"
-                  >
-                    <Trash2 className="w-4 h-4" />
-                    <span className="hidden sm:inline">Clear Chat</span>
-                  </Button>
-                )}
-                {upcomingVideoSessions.length > 0 && (
-                  <Button onClick={() => handleJoinCall(upcomingVideoSessions[0].video_room_id)} size="sm" className="bg-primary hover:bg-primary text-foreground font-bold gap-2 text-xs sm:text-sm">
-                    <Video className="w-4 h-4" />
-                    <span className="hidden sm:inline">Join Call</span>
-                  </Button>
-                )}
-                {!clientProfile && selectedClient && selectedClient.otherUserId && (
-                  <Button onClick={() => setScheduleModalOpen(true)} size="sm" variant="outline" className="border-primary/50 text-primary hover:bg-primary/10 gap-2 text-xs sm:text-sm">
-                    <CalendarPlus className="w-4 h-4" />
-                    <span className="hidden sm:inline">Schedule</span>
-                  </Button>
-                )}
-              </div>
-            </div>
-
-            <div className="flex-1 overflow-y-auto p-4 space-y-3">
-              {[...messages].reverse().map((message) => {
-                const isOwn = message.sender_id === user?.id;
-                return (
-                  <div key={message.id} className={cn("flex gap-2 items-end group", isOwn && "flex-row-reverse")}>
-                    <Avatar className="h-7 w-7 flex-shrink-0 mb-1">
-                      <AvatarFallback className="text-xs font-bold" style={{
-                        background: isOwn ? (clientProfile ? 'linear-gradient(135deg, #4B91DD, #4B91DD)' : 'linear-gradient(135deg, #4B91DD, #4B91DD)') : 'hsl(var(--secondary))',
-                        color: isOwn && !clientProfile ? 'black' : 'white'
-                      }}>
-                        {message.sender_name?.[0]?.toUpperCase()}
-                      </AvatarFallback>
-                    </Avatar>
-                    <div className={cn("flex flex-col max-w-[70%]", isOwn && "items-end")}>
-                      <div className="rounded-2xl px-4 py-2.5 relative" style={isOwn ? {
-                        background: clientProfile ? 'linear-gradient(135deg, rgba(75,145,221,0.8), rgba(21,128,61,0.9))' : 'linear-gradient(135deg, rgba(75,145,221,0.85), rgba(180,140,30,0.9))',
-                        color: clientProfile ? 'white' : '#191615'
-                      } : { background: 'hsl(var(--secondary))', color: 'hsl(var(--foreground))' }}>
-                        <p className="text-sm whitespace-pre-wrap">{message.content}</p>
-                        {isOwn && (
-                          <button
-                            onClick={async () => {
-                              if (window.confirm("Are you sure you want to delete this message?")) {
-                                await base44.entities.Message.delete(message.id);
-                                queryClient.invalidateQueries({ queryKey: ["messages", selectedConversation] });
-                              }
-                            }}
-                            className="absolute -left-8 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-red-400 opacity-0 group-hover:opacity-100 transition-all"
-                            title="Delete message"
-                          >
-                            <Trash2 className="w-4 h-4" />
-                          </button>
-                        )}
-                      </div>
-                      {message.media_urls?.length > 0 && (
-                        <div className="mt-2 space-y-2 max-w-xs">
-                          {(message.media_urls || []).map((url, idx) => (
-                            <div key={idx} className="rounded-xl overflow-hidden">
-                              {url.match(/\.(jpg|jpeg|png|gif|webp)$/i) ? (
-                                <img src={url} alt="Media" className="max-w-full h-auto rounded-xl" />
-                              ) : (
-                                <video src={url} controls className="max-w-full h-auto rounded-xl" />
-                              )}
-                            </div>
-                          ))}
-                        </div>
-                      )}
-                      <span className="text-xs text-gray-700 mt-1 px-1">
-                        {safeDateParse(message.created_date).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })}
-                      </span>
-                    </div>
-                  </div>
-                );
-              })}
-              <div ref={messagesEndRef} />
-            </div>
-
-            <div className="p-4" style={{ borderTop: '1px solid hsl(var(--border))' }}>
-              {attachedMedia.length > 0 && (
-                <div className="flex flex-wrap gap-2 mb-3">
-                  {attachedMedia.map((media, idx) => (
-                    <div key={idx} className="relative group w-14 h-14 rounded-lg overflow-hidden" style={{ border: '1px solid hsl(var(--border))' }}>
-                      {media.type === 'image' ? <img src={media.url} alt="" className="w-full h-full object-cover" /> : <video src={media.url} className="w-full h-full object-cover" />}
-                      <button onClick={() => setAttachedMedia(attachedMedia.filter((_, i) => i !== idx))}
-                        className="absolute inset-0 bg-black/60 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center">
-                        <X className="w-3 h-3 text-foreground" />
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              )}
-              <form onSubmit={handleSendMessage} className="flex gap-2">
-                <Input placeholder="Type a message..." value={messageContent} onChange={(e) => setMessageContent(e.target.value)}
-                  className="flex-1 text-foreground placeholder:text-muted-foreground h-10"
-                  style={{ background: 'hsl(var(--secondary))', border: '1px solid hsl(var(--border))' }} />
-                <input ref={fileInputRef} type="file" multiple accept="image/*,video/*" onChange={handleMediaUpload} disabled={isUploadingMedia} className="hidden" />
-                <Button type="button" variant="ghost" size="icon" disabled={isUploadingMedia} onClick={() => fileInputRef.current?.click()}
-                  className="text-muted-foreground hover:text-foreground h-10 w-10" style={{ border: '1px solid hsl(var(--border))' }}>
-                  {isUploadingMedia ? <Loader2 className="w-4 h-4 animate-spin" /> : <Image className="w-4 h-4" />}
-                </Button>
-                <Button type="submit" disabled={!messageContent.trim() && attachedMedia.length === 0} className="h-10 px-4 font-bold"
-                  style={clientProfile ? { background: 'linear-gradient(135deg, #4B91DD, #4B91DD)', color: 'white' } : { background: 'linear-gradient(135deg, #4B91DD, #4B91DD)', color: 'black' }}>
-                  <Send className="w-4 h-4" />
-                </Button>
-              </form>
-            </div>
-          </>
-        ) : (
-          <div className="flex-1 flex items-center justify-center">
-            <div className="text-center space-y-3">
-              <div className="w-16 h-16 rounded-2xl mx-auto flex items-center justify-center" style={{ background: 'rgba(75,145,221,0.08)', border: '1px solid rgba(75,145,221,0.15)' }}>
-                <MessageCircle className="w-8 h-8 text-primary/50" />
-              </div>
-              <h3 className="font-bold text-foreground">Select a conversation</h3>
-              <p className="text-muted-foreground text-sm">{clientProfile ? "Choose someone to start messaging" : "Pick a client under \"Message a client\" to start a conversation."}</p>
-            </div>
+      {/* Chat */}
+      <div className={cn("flex-1 flex flex-col rounded-2xl border border-border bg-card overflow-hidden min-w-0", showList && "hidden lg:flex")}>
+        {!selected ? (
+          <div className="flex-1 flex flex-col items-center justify-center text-muted-foreground gap-2">
+            <MessageCircle className="w-10 h-10 opacity-40" />
+            <p className="text-sm">Pick a chat, or start a new one.</p>
           </div>
+        ) : !thread ? (
+          <div className="flex-1 flex items-center justify-center"><Loader2 className="w-5 h-5 animate-spin" /></div>
+        ) : (
+          <>
+            <div className="flex items-center gap-2 px-2 sm:px-3 py-2 border-b border-border">
+              <Button size="icon" variant="ghost" className="lg:hidden" onClick={() => select(null)} aria-label="Back to chats"><ArrowLeft className="w-5 h-5" /></Button>
+              <div className={cn("w-9 h-9 rounded-full flex items-center justify-center text-xs font-semibold shrink-0", conv.kind === "group" ? "bg-primary/15 text-primary" : "bg-muted")}>
+                {conv.kind === "group" ? <Users className="w-4 h-4" /> : initials(conv.name)}
+              </div>
+              <button className="flex-1 min-w-0 text-left" onClick={() => setInfoOpen(true)}>
+                <div className="font-semibold text-sm truncate">{conv.name}</div>
+                <div className="text-[11px] text-muted-foreground truncate">
+                  {conv.typing?.length ? `${conv.typing.join(", ")} typing…` : conv.kind === "group" ? conv.members.map((m) => m.name.split(" ")[0]).join(", ") : conv.other_is_staff ? "Staff" : "Member"}
+                </div>
+              </button>
+              {ptPair && video?.upcoming?.[0] && <Button size="sm" onClick={() => setRoom(video.upcoming[0].video_room_id)}><Video className="w-4 h-4 sm:mr-1" /><span className="hidden sm:inline">Join call</span></Button>}
+              <Button size="icon" variant="ghost" onClick={() => setInfoOpen(true)} aria-label="Chat details"><Info className="w-5 h-5" /></Button>
+            </div>
+            {thread.viewer && (
+              <div className="text-xs bg-amber-50 dark:bg-amber-950/40 text-amber-900 dark:text-amber-200 px-3 py-1.5 flex items-center gap-1">
+                <Eye className="w-3.5 h-3.5" />You&apos;re viewing this chat as an admin. Only people in it can reply.{conv.reported ? " It was reported." : ""}
+              </div>
+            )}
+            <ChatThread
+              data={thread}
+              meId={me?.id}
+              readOnly={!thread.can_post && !thread.can_moderate}
+              onLoadOlder={loadOlder}
+              loadingOlder={loadingOlder}
+              onEdit={(id, text) => patch("chatEdit", { message_id: id, text })}
+              onDelete={(id) => patch("chatDelete", { message_id: id })}
+              onReact={(id, emoji) => patch("chatReact", { message_id: id, emoji })}
+              onReport={(id) => setReportMsg(id)}
+            />
+            {thread.can_post ? (
+              <ChatComposer conversationId={conv.id} onSend={onSend} onTyping={() => call("chatTyping", { conversation_id: conv.id })} />
+            ) : !thread.viewer && thread.post_problem ? (
+              <p className="text-xs text-muted-foreground text-center p-3 border-t border-border">{thread.post_problem}</p>
+            ) : null}
+          </>
         )}
       </div>
 
-      {!clientProfile && selectedClient && selectedClient.otherUserId && (
-        <ScheduleVideoModal
-          open={scheduleModalOpen}
-          onOpenChange={setScheduleModalOpen}
-          clientId={clients.find(c => c.user_id === selectedClient.otherUserId || c.id === selectedClient.otherUserId)?.id || selectedClient.otherUserId}
-          clientName={selectedClient.otherUserName}
-          trainerId={user?.id}
-          onSuccess={() => {
-            queryClient.invalidateQueries({ queryKey: ["upcomingVideoSessions"] });
-            queryClient.invalidateQueries({ queryKey: ["messages"] });
-          }}
-        />
+      <NewChatDialog open={newOpen} onOpenChange={setNewOpen} onOpened={(id) => { qc.invalidateQueries({ queryKey: ["chatInbox"] }); select(id); }} />
+      <ChatSettingsDialog open={settingsOpen} onOpenChange={setSettingsOpen} isStaff={!!me?.staff} />
+      {me?.admin && <ReportsDialog open={reportsOpen} onOpenChange={setReportsOpen} onOpenChat={(id) => { setAsUser("me"); select(id); }} />}
+      {thread && (
+        <ChatInfoSheet open={infoOpen} onOpenChange={setInfoOpen} data={thread} meId={me?.id} video={videoBlock}
+          onChanged={() => { load(thread.conversation.id); qc.invalidateQueries({ queryKey: ["chatInbox"] }); }}
+          onLeft={() => { setInfoOpen(false); select(null); qc.invalidateQueries({ queryKey: ["chatInbox"] }); }} />
       )}
-
-      {videoCallOpen && activeRoomId && (
-        <VideoCallRoom
-          open={videoCallOpen}
-          onOpenChange={setVideoCallOpen}
-          roomId={activeRoomId}
-          userName={clientProfile ? clientProfile.full_name : user?.full_name}
-        />
+      {thread && <ReportDialog open={!!reportMsg} onOpenChange={(v) => !v && setReportMsg(null)} conversationId={thread.conversation.id} messageId={reportMsg} />}
+      {ptPair && video?.client && (
+        <ScheduleVideoModal open={scheduleOpen} onOpenChange={setScheduleOpen} clientId={video.client.id} clientName={video.client.full_name} trainerId={me.id}
+          onSuccess={() => { qc.invalidateQueries({ queryKey: ["chatVideo"] }); load(conv.id); }} />
       )}
+      {room && <VideoCallRoom open={!!room} onOpenChange={(v) => !v && setRoom(null)} roomId={room} userName={me?.name} />}
     </div>
   );
 }

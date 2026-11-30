@@ -44,17 +44,7 @@ export default function ScheduleVideoModal({ open, onOpenChange, clientId, clien
       });
 
       // Send an automated message about the scheduled call
-      const conversationId = [trainerId, clientId].sort().join("-");
-      await base44.entities.Message.create({
-        conversation_id: conversationId,
-        sender_id: trainerId,
-        sender_name: "System",
-        receiver_id: clientId,
-        receiver_name: clientName,
-        content: `📹 A live video coaching session has been scheduled for ${date} at ${startTime}.`,
-        timestamp: new Date().toISOString(),
-        read: false
-      });
+      await base44.functions.invoke('chatSendDirect', { client_id: clientId, text: `📹 A live video coaching session has been scheduled for ${date} at ${startTime}.` });
 
       toast.success("Video session scheduled.");
       onSuccess?.(newSession);

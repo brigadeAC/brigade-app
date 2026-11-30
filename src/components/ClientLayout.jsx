@@ -115,7 +115,8 @@ export default function ClientLayout({ children, currentPageName }) {
 
   const { data: unreadMessages = [] } = useQuery({
     queryKey: ["unreadMessages", user?.id],
-    queryFn: () => base44.entities.Message.filter({ receiver_id: user?.id, read: false }),
+    // Messaging: badges only read .length, so the unread count is returned as { length }.
+    queryFn: async () => ({ length: (await base44.functions.invoke('chatUnread', {})).data?.count || 0 }),
     enabled: !!user?.id,
     refetchInterval: 60000,
   });

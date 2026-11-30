@@ -660,7 +660,9 @@ test('programs: today shows today, messages send once, nothing goes early', asyn
   assert.ok(today.includes('Day one lesson'));
   assert.ok(!JSON.stringify(await api.fn('programTodayForMe', {}, members.bob.token)).includes('Day one lesson'), 'not for others');
   await Promise.all([1, 2, 3].map(() => api.call('POST', 'cron/program-tick', {}, null, { 'x-cron-secret': CRON_SECRET })));
-  const msgs = (await api.list('Message', cara.token)).map((m) => m.content);
+  const inbox = await api.fn('chatInbox', {}, cara.token);
+  const conv = inbox.conversations.find((c) => c.kind === 'dm' && c.other_id === coach.id);
+  const msgs = conv ? (await api.fn('chatMessages', { conversation_id: conv.id }, cara.token)).messages.map((m) => m.body) : [];
   assert.equal(msgs.filter((m) => m === 'Welcome to day one').length, 1, 'sent exactly once');
   assert.equal(msgs.filter((m) => m === 'This is day two').length, 0, 'tomorrow is not sent early');
 });
