@@ -59,9 +59,9 @@ const GUIDES = {
   Messages: {
     title: "Messaging",
     steps: [
-      "Pick a client from the list to open your conversation.",
-      "New messages arrive automatically while the chat is open.",
-      "Attach photos or videos with the image button next to the message box.",
+      "Tap New to message anyone at the gym, or start a group.",
+      "Send photos and videos with the paperclip, or tap the mic to record a voice message.",
+      "Mute a chat, block someone or report a problem from the chat's details.",
     ],
   },
   CRM: {
