@@ -5632,7 +5632,8 @@ function wodifyScoring(c) {
   if (rt === 'each round' || rt.startsWith('each round') || rt === 'sets & max reps') {
     // A score for every round/set. The metric comes from Wodify's each_round_type ("Time", "Reps"...).
     const et = String(c.each_round_type || (rt.startsWith('each round for ') ? rt.slice(15) : rt === 'sets & max reps' ? 'reps' : '')).toLowerCase();
-    const metric = { time: 'time', reps: 'reps', weight: 'load', calories: 'calories', distance: 'distance' }[et] || (et ? 'reps' : 'time');
+    // Wodify words it loosely ("For Time ↓ Shorter is Better"), so match on the word.
+    const metric = /time/.test(et) ? 'time' : /rep/.test(et) ? 'reps' : /weight|load/.test(et) ? 'load' : /calor/.test(et) ? 'calories' : /distance/.test(et) ? 'distance' : 'time';
     const out = { type: 'each_round', round_metric: metric };
     const text = [c.prefix_text, c.description].map((x) => wodifyText(x || '')).join('\n');
     const m = /\b(\d{1,2})\s*(?:sets|rounds|intervals)\b/i.exec(text) || /\(\s*(\d{1,2})\s*sets?\s*\)/i.exec(text);
@@ -5676,7 +5677,7 @@ function wodifyKind(name, header, scoring, componentType) {
   };
   let own = byName(String(name || '').toLowerCase());
   // A part named after a lift but scored for time or rounds ("Upper Press and Pull" for time) is a workout.
-  if (own === 'strength' && !/weightlifting/i.test(componentType || '') && ['time', 'rounds_reps', 'reps', 'calories', 'distance', 'each_round'].includes(scoring.type)) own = 'metcon';
+  if (own === 'strength' && !/strength|skill/i.test(name || '') && !/weightlifting/i.test(componentType || '') && ['time', 'rounds_reps', 'reps', 'calories', 'distance', 'each_round'].includes(scoring.type)) own = 'metcon';
   if (own) return own;
   if (/weightlifting/i.test(componentType || '') || scoring.type === 'load') return 'strength';
   if (['time', 'rounds_reps', 'reps', 'calories', 'distance', 'each_round'].includes(scoring.type)) return 'metcon';
