@@ -88,7 +88,8 @@ test('a coach runs classes but cannot change memberships, schedule, families or 
     assert.equal(r.status, 403, `${type}: ${JSON.stringify(r.data)}`);
   }
   // What a coach can still do: run a class.
-  const { date, time } = eastern(Date.now() + 2 * 3600000);
+  // Tomorrow mid-morning, so the test never schedules a class that runs past midnight.
+  const date = addDays(eastern().date, 1); const time = '10:00';
   const s = await api.create('ClassSession', { class_type_id: crossfit.id, class_type_name: 'CrossFit', date, start_time: time, duration_min: 60, slot_id: null }, coach.token);
   assert.ok(s.id, JSON.stringify(s));
   assert.equal((await api.fn('classRoster', { session_id: s.id }, coach.token)).success, true);
