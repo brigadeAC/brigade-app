@@ -8,7 +8,8 @@ import { Textarea } from "@/components/ui/textarea";
 import { Label } from "@/components/ui/label";
 import { Badge } from "@/components/ui/badge";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
-import { ArrowDown, ArrowUp, ChevronLeft, ChevronRight, Copy, Loader2, Plus, Settings2, Trash2, X } from "lucide-react";
+import { ArrowDown, ArrowUp, ChevronLeft, ChevronRight, Copy, Download, Loader2, Plus, Settings2, Trash2, X } from "lucide-react";
+import WodifyImport from "@/components/workouts/WodifyImport";
 import { toast } from "sonner";
 import { todayKey, addDays, fromKey } from "@/lib/programs";
 import { errorMessage } from "@/components/classes/coach/api";
@@ -355,11 +356,14 @@ export default function DailyWorkouts() {
   const { data, isLoading } = useQuery({ queryKey: ["dailyWorkouts", weekStart], queryFn: () => fetchWorkouts(weekStart, weekEnd) });
   const workouts = data?.workouts || [];
   const publishDefaults = data?.publish_defaults || lib.publish_defaults;
+  const usedTypes = [...new Set(workouts.map((w) => w.class_type_id || null))];
   const typeName = (id) => (id ? classTypes.find((t) => t.id === id)?.name || "Class" : "All classes");
 
   const [editing, setEditing] = useState(null);
   const [copying, setCopying] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [wodifyOpen, setWodifyOpen] = useState(false);
+  const [typeFilter, setTypeFilter] = useState("all");
   const refresh = () => qc.invalidateQueries({ queryKey: ["dailyWorkouts"] });
 
   const openNew = (date) => setEditing({ date, class_type_id: null, title: "", sections: [], coach_notes: "" });
@@ -372,6 +376,7 @@ export default function DailyWorkouts() {
           <p className="text-sm text-muted-foreground">Write each day&apos;s class workout. Members see it once it&apos;s published.</p>
         </div>
         <div className="flex gap-2">
+          {isAdmin && <Button variant="outline" size="sm" className="gap-1.5" onClick={() => setWodifyOpen(true)}><Download className="w-4 h-4" /> Import from Wodify</Button>}
           {canSettings && <Button variant="outline" size="sm" className="gap-1.5" onClick={() => setSettingsOpen(true)}><Settings2 className="w-4 h-4" /> Publish time</Button>}
           {canEdit && <Button variant="outline" size="sm" className="gap-1.5" onClick={() => setCopying(true)} disabled={!workouts.length}><Copy className="w-4 h-4" /> Copy week forward</Button>}
         </div>
@@ -382,6 +387,12 @@ export default function DailyWorkouts() {
         <Button variant="outline" size="icon" onClick={() => setWeekStart(addDays(weekStart, 7))} aria-label="Next week"><ChevronRight className="w-4 h-4" /></Button>
         <p className="font-medium text-foreground">{fmtDay(weekStart, { month: "short", day: "numeric" })} – {fmtDay(weekEnd, { month: "short", day: "numeric", year: "numeric" })}</p>
         {weekStart !== mondayOf(today) && <Button variant="ghost" size="sm" onClick={() => setWeekStart(mondayOf(today))}>This week</Button>}
+        {usedTypes.length > 1 && (
+          <select className="ml-auto h-9 rounded-md border border-input bg-background px-2 text-sm" value={typeFilter} onChange={(e) => setTypeFilter(e.target.value)} aria-label="Show workouts for">
+            <option value="all">All programs</option>
+            {usedTypes.map((id) => <option key={id || "general"} value={id || ""}>{typeName(id)}</option>)}
+          </select>
+        )}
       </div>
 
       {isLoading ? (
@@ -389,7 +400,7 @@ export default function DailyWorkouts() {
       ) : (
         <div className="grid gap-3 md:grid-cols-2 lg:grid-cols-7">
           {days.map((d) => {
-            const list = workouts.filter((w) => w.date === d);
+            const list = workouts.filter((w) => w.date === d && (typeFilter === "all" || (w.class_type_id || "") === typeFilter));
             return (
               <div key={d} className={`rounded-xl border bg-card p-3 space-y-2 ${d === today ? "border-primary" : "border-border"}`}>
                 <div className="flex items-baseline justify-between">
@@ -425,6 +436,7 @@ export default function DailyWorkouts() {
           onSaved={() => { setEditing(null); refresh(); }}
         />
       )}
+      {isAdmin && <WodifyImport open={wodifyOpen} onOpenChange={setWodifyOpen} onImported={() => { refresh(); qc.invalidateQueries({ queryKey: ["classTypes"] }); }} />}
       {copying && <CopyDialog weekStart={weekStart} onClose={() => setCopying(false)} onDone={(to) => { setCopying(false); refresh(); setWeekStart(mondayOf(to)); }} />}
       {settingsOpen && (
         <PublishSettingsDialog

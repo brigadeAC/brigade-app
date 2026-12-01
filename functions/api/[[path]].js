@@ -958,7 +958,7 @@ function normalizeSections(list) {
       id,
       kind: WORKOUT_SECTION_KINDS.has(s?.kind) ? s.kind : 'other',
       title: String(s?.title || '').slice(0, 200),
-      description: String(s?.description || '').slice(0, 5000),
+      description: String(s?.description || '').slice(0, 20000),
       scoring: normalizeScoring(s?.scoring),
       movement_ids: (Array.isArray(s?.movement_ids) ? s.movement_ids : []).filter((x) => typeof x === 'string' && x).slice(0, 30),
       benchmark_id: typeof s?.benchmark_id === 'string' && s.benchmark_id ? s.benchmark_id : null,
@@ -1133,7 +1133,7 @@ async function workoutFunction(name, payload, user, env) {
         class_type_id: classTypeId,
         title: String(p.title ?? existing?.title ?? '').slice(0, 200),
         sections: normalizeSections(p.sections ?? existing?.sections),
-        coach_notes: String(p.coach_notes ?? existing?.coach_notes ?? '').slice(0, 5000),
+        coach_notes: String(p.coach_notes ?? existing?.coach_notes ?? '').slice(0, 60000),
         status,
         publish_at: publishAt,
       };
@@ -5406,6 +5406,279 @@ async function handleChatRoute(request, env, url, segs, method) {
 }
 // ===== end Messaging =====
 
+// ===== Wodify programming import =====
+// Copies group workouts from Wodify (GET /workouts) into the app's daily
+// Workouts. Each Wodify program becomes a class type of the same name (made
+// on first use when none exists). Only admins run it. The browser drives the
+// one-time import page by page (wodifyImportPage); the 15-minute job keeps the
+// chosen programs in step for the next few weeks (runWodifySync) once an admin
+// turns syncing on. A workout a coach wrote in the app is never overwritten.
+const WODIFY_BASE = 'https://api.wodify.com/v1';
+const WODIFY_PAGE = 20;            // workouts per import call (one detail request each)
+const WODIFY_SYNC_PER_TICK = 15;   // detail fetches per 15-minute job run
+const WODIFY_SYNC_BACK_DAYS = 3;
+const WODIFY_SYNC_AHEAD_DAYS = 21;
+
+const wodifyConfigured = (env) => !!env.WODIFY_API_KEY;
+
+async function wodifyGet(env, path, query = {}) {
+  const url = new URL((env.WODIFY_API_BASE || WODIFY_BASE).replace(/\/$/, '') + path);
+  for (const [k, v] of Object.entries(query)) if (v !== undefined && v !== null && v !== '') url.searchParams.set(k, String(v));
+  for (let attempt = 0; ; attempt += 1) {
+    const res = await fetch(url.toString(), { headers: { 'x-api-key': env.WODIFY_API_KEY, accept: 'application/json' } });
+    if (res.status === 429 && attempt < 3) { await new Promise((r) => setTimeout(r, 1200 * (attempt + 1))); continue; }
+    const text = await res.text();
+    let data = null;
+    try { data = JSON.parse(text); } catch { /* not json */ }
+    if (!res.ok) {
+      const msg = data?.MoreInfo || data?.UserMessage || data?.message || `Wodify answered ${res.status}.`;
+      throw new Error(res.status === 401 || res.status === 403 ? 'Wodify refused the API key. Check WODIFY_API_KEY.' : String(msg).slice(0, 300));
+    }
+    return data || {};
+  }
+}
+const wodifyPause = () => new Promise((r) => setTimeout(r, 220)); // stays under 5 requests a second
+
+// Wodify stores rich text as HTML; the app shows plain text.
+function wodifyText(html) {
+  if (!html) return '';
+  let s = String(html);
+  s = s.replace(/<a\b[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi, (_, href, inner) => {
+    const label = inner.replace(/<[^>]+>/g, '').trim();
+    return label && label !== href ? `${label} (${href})` : href;
+  });
+  s = s.replace(/<br\s*\/?>/gi, '\n').replace(/<li[^>]*>/gi, '\n• ').replace(/<\/li>/gi, '').replace(/<\/(p|div|h[1-6]|ul|ol|tr)>/gi, '\n');
+  s = s.replace(/<[^>]+>/g, '');
+  s = s.replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"')
+    .replace(/&#39;|&rsquo;|&lsquo;/g, "'").replace(/&ldquo;|&rdquo;/g, '"').replace(/&ndash;/g, '–').replace(/&mdash;/g, '—')
+    .replace(/&#(\d+);/g, (_, n) => String.fromCharCode(Number(n)));
+  s = s.split('\n').map((l) => l.replace(/[ \t ]+/g, ' ').trimEnd()).join('\n');
+  return s.replace(/^\s*• \s*$/gm, '').replace(/\n{3,}/g, '\n\n').trim();
+}
+
+const WODIFY_SCORING = {
+  'time': 'time', 'amrap - rounds & reps': 'rounds_reps', 'amrap - rounds': 'rounds_reps', 'amrap - reps': 'reps',
+  'max reps': 'reps', 'reps': 'reps', 'weight': 'load', 'total weight': 'load', 'weightlifting variable reps & sets': 'load',
+  'calories': 'calories', 'distance': 'distance', 'checkmark': 'check', 'no measure': 'none',
+};
+function wodifyScoring(c) {
+  const rt = String(c.result_type || '').toLowerCase();
+  let type = WODIFY_SCORING[rt];
+  if (rt === 'each round') type = WODIFY_SCORING[String(c.each_round_type || '').toLowerCase()] || 'reps';
+  if (!type) type = rt ? 'check' : 'none';
+  const out = { type };
+  if (type === 'load') out.unit = /kg/i.test(c.uom_weight || '') ? 'kg' : 'lb';
+  if (type === 'distance') out.unit = /km/i.test(c.uom_distance || '') ? 'km' : /mi/i.test(c.uom_distance || '') ? 'mi' : 'm';
+  if (type === 'calories') out.unit = 'cal';
+  return out;
+}
+function wodifyKind(name, header, scoring, componentType) {
+  const byName = (n) => {
+    if (/warm[\s-]?up|activation|\bprep\b/.test(n)) return 'warmup';
+    if (/cool[\s-]?down|accessor|optional|mobility|stretch|pliab|recovery/.test(n)) return 'accessory';
+    if (/strength|weightlift|squat|press|deadlift|clean|snatch|jerk/.test(n)) return 'strength';
+    if (/wod|workout|metcon|conditioning|challenge/.test(n)) return 'metcon';
+    return null;
+  };
+  const own = byName(String(name || '').toLowerCase());
+  if (own) return own;
+  if (/weightlifting/i.test(componentType || '') || scoring.type === 'load') return 'strength';
+  if (['time', 'rounds_reps', 'reps', 'calories', 'distance'].includes(scoring.type)) return 'metcon';
+  return byName(String(header || '').toLowerCase()) || 'other';
+}
+
+// One Wodify workout (from GET /workouts/{id}) -> the app's Workout fields.
+function wodifyToWorkout(w) {
+  const sections = [];
+  let header = '';
+  const comps = [...(w.workout_components || [])].sort((a, b) => (a.order || 0) - (b.order || 0));
+  for (const c of comps) {
+    if (c.is_section) { header = c.name || ''; continue; }
+    const scoring = wodifyScoring(c);
+    const parts = [];
+    if (c.prefix_text) parts.push(wodifyText(c.prefix_text));
+    if (c.description) parts.push(wodifyText(c.description));
+    else if (c.component) parts.push(c.component);
+    if (c.rep_scheme) parts.push(`Reps: ${c.rep_scheme}`);
+    if (c.comment) parts.push(wodifyText(c.comment));
+    for (const v of [...(c.videos || []), ...(c.video_url ? [{ name: c.video_name, url: c.video_url }] : [])]) {
+      const url = v.url || v.video_url;
+      if (url) parts.push(`Video: ${v.name || v.video_name || ''} ${url}`.replace(/\s+/g, ' ').trim());
+    }
+    const onlyVideo = !c.name && !c.component && !c.description && parts.length && parts.every((x) => x.startsWith('Video:'));
+    const title = String(c.name || c.component || (onlyVideo ? 'Video' : header) || 'Part').slice(0, 200);
+    sections.push({
+      id: `w${c.id}`,
+      kind: wodifyKind(title, header, scoring, c.component_type),
+      title,
+      description: parts.filter(Boolean).join('\n\n'),
+      scoring,
+      movement_ids: [],
+      benchmark_id: null,
+    });
+  }
+  const notes = [wodifyText(w.comment), wodifyText(w.notes)].filter(Boolean).join('\n\n');
+  const publishDate = isDateKey(w.internal_publish_date) && w.internal_publish_date > '1901-01-01' ? w.internal_publish_date : pAddDays(w.date, -1);
+  const publishTime = String(w.internal_publish_time || '20:00').slice(0, 5);
+  return {
+    title: String(w.name || '').slice(0, 200),
+    sections,
+    coach_notes: notes,
+    status: 'published',
+    publish_at: new Date(easternToUTC(publishDate, publishTime)).toISOString(),
+  };
+}
+
+// The class type a Wodify program's workouts are filed under.
+async function wodifyClassType(env, program, user, cache) {
+  if (cache.has(program.id)) return cache.get(program.id);
+  const types = await selectEntities(env, 'ClassType');
+  let t = types.find((x) => String(x.wodify_program_id || '') === String(program.id))
+    || types.find((x) => String(x.name || '').trim().toLowerCase() === String(program.name || '').trim().toLowerCase());
+  if (!t) {
+    t = await insertEntity(env, 'ClassType', {
+      name: String(program.name || 'Wodify program').slice(0, 100), reservable: false, default_capacity: null,
+      default_duration_min: 60, is_active: true, track_only: true, source: 'wodify', wodify_program_id: program.id,
+    }, user?.email || 'wodify-sync');
+  } else if (!t.wodify_program_id) {
+    t = await patchEntity(env, t, { wodify_program_id: program.id });
+  }
+  cache.set(program.id, t);
+  return t;
+}
+
+// Save one Wodify workout. Returns 'created' | 'updated' | 'unchanged' | 'kept' (a coach's own workout holds that day).
+async function wodifySaveWorkout(env, detail, program, user, cache) {
+  const type = await wodifyClassType(env, program, user, cache);
+  const updated = detail.updated?.updated_on_datetime || detail.created?.created_on_datetime || '';
+  const mine = (await selectEntities(env, 'Workout', `json_extract(data,'$.wodify_id') = ?`, [detail.id]))[0];
+  const slot = mine || (await selectEntities(env, 'Workout',
+    `json_extract(data,'$.date') = ? AND COALESCE(json_extract(data,'$.class_type_id'),'') = ?`, [detail.date, type.id]))[0];
+  if (slot && !slot.wodify_id) return 'kept';
+  if (slot && slot.wodify_updated === updated && slot.date === detail.date) return 'unchanged';
+  const data = {
+    date: detail.date, class_type_id: type.id, ...wodifyToWorkout(detail),
+    source: 'wodify', wodify_id: detail.id, wodify_program_id: program.id, wodify_updated: updated,
+    wodify_copied_from: detail.copied_from_workout || null,
+  };
+  if (slot) { await patchEntity(env, slot, data); return 'updated'; }
+  await insertEntity(env, 'Workout', data, user?.email || 'wodify-sync');
+  return 'created';
+}
+
+function wodifySearchQuery(programId, from, to) {
+  const q = [`program_id|eq|${Number(programId)}`];
+  if (isDateKey(from)) q.push(`date|gte|${from}`);
+  if (isDateKey(to)) q.push(`date|lte|${to}`);
+  return q.join(';');
+}
+
+async function wodifySyncSettings(env) {
+  const row = await getState(env, 'wodify_sync');
+  try { return { enabled: false, program_ids: [], ...(row?.value ? JSON.parse(row.value) : {}) }; } catch { return { enabled: false, program_ids: [] }; }
+}
+
+// 15-minute job: refresh the chosen programs for the next few weeks, a few workouts per run.
+async function runWodifySync(env) {
+  if (!wodifyConfigured(env)) return { skipped: 'not configured' };
+  const s = await wodifySyncSettings(env);
+  if (!s.enabled || !s.program_ids.length) return { skipped: 'off' };
+  const from = pAddDays(programToday(), -WODIFY_SYNC_BACK_DAYS);
+  const to = pAddDays(programToday(), WODIFY_SYNC_AHEAD_DAYS);
+  const programs = (await wodifyGet(env, '/programs')).programs || [];
+  const cache = new Map();
+  const counts = { created: 0, updated: 0, unchanged: 0, kept: 0 };
+  let fetched = 0;
+  for (const pid of s.program_ids) {
+    const program = programs.find((p) => String(p.id) === String(pid));
+    if (!program) continue;
+    await wodifyPause();
+    const list = (await wodifyGet(env, '/workouts/search', { q: wodifySearchQuery(pid, from, to), page_size: 100 })).workouts || [];
+    for (const h of list) {
+      const have = (await selectEntities(env, 'Workout', `json_extract(data,'$.wodify_id') = ?`, [h.id]))[0];
+      const updated = h.updated?.updated_on_datetime || h.created?.created_on_datetime || '';
+      if (have && have.wodify_updated === updated && have.date === h.date) { counts.unchanged += 1; continue; }
+      if (fetched >= WODIFY_SYNC_PER_TICK) return { ...counts, more: true };
+      await wodifyPause();
+      const detail = await wodifyGet(env, `/workouts/${h.id}`);
+      fetched += 1;
+      counts[await wodifySaveWorkout(env, detail, program, null, cache)] += 1;
+    }
+  }
+  await setState(env, 'wodify_sync_last', JSON.stringify({ at: nowISO(), ...counts }));
+  return counts;
+}
+
+async function runWodifyFunction(name, p, { env, user }) {
+  if (user?.role !== 'admin') return NO_PERMISSION;
+  if (!wodifyConfigured(env)) return { success: false, error: 'Wodify is not connected. Add the WODIFY_API_KEY secret first.', code: 'not_configured' };
+  try {
+    switch (name) {
+      case 'wodifyPrograms': {
+        const programs = ((await wodifyGet(env, '/programs')).programs || [])
+          .map((x) => ({ id: x.id, name: x.name, is_active: !!x.is_active }))
+          .sort((a, b) => (b.is_active - a.is_active) || a.name.localeCompare(b.name));
+        const { results } = await env.DB.prepare(
+          `SELECT json_extract(data,'$.wodify_program_id') AS pid, COUNT(*) AS n, MAX(json_extract(data,'$.date')) AS last
+           FROM entities WHERE entity_type='Workout' AND json_extract(data,'$.wodify_id') IS NOT NULL GROUP BY pid`
+        ).all();
+        const have = Object.fromEntries(results.map((r) => [String(r.pid), { count: r.n, last_date: r.last }]));
+        const lastSync = await getState(env, 'wodify_sync_last');
+        return {
+          success: true,
+          programs: programs.map((x) => ({ ...x, imported: have[String(x.id)] || null })),
+          sync: await wodifySyncSettings(env),
+          last_sync: lastSync?.value ? JSON.parse(lastSync.value) : null,
+        };
+      }
+      case 'wodifyImportPage': {
+        const pid = Number(p.program_id);
+        if (!pid) return { success: false, error: 'Pick a program.' };
+        const page = Math.max(1, Math.floor(Number(p.page) || 1));
+        const programs = (await wodifyGet(env, '/programs')).programs || [];
+        const program = programs.find((x) => Number(x.id) === pid);
+        if (!program) return { success: false, error: 'Wodify has no program with that id.' };
+        const res = await wodifyGet(env, '/workouts/search', { q: wodifySearchQuery(pid, p.from, p.to), page, page_size: WODIFY_PAGE, sort: 'date' });
+        const cache = new Map();
+        const counts = { created: 0, updated: 0, unchanged: 0, kept: 0 };
+        const errors = [];
+        for (const h of res.workouts || []) {
+          try {
+            const have = (await selectEntities(env, 'Workout', `json_extract(data,'$.wodify_id') = ?`, [h.id]))[0];
+            const updated = h.updated?.updated_on_datetime || h.created?.created_on_datetime || '';
+            if (have && have.wodify_updated === updated && have.date === h.date) { counts.unchanged += 1; continue; }
+            await wodifyPause();
+            const detail = await wodifyGet(env, `/workouts/${h.id}`);
+            counts[await wodifySaveWorkout(env, detail, program, user, cache)] += 1;
+          } catch (e) {
+            errors.push(`${h.date} ${h.name}: ${String(e?.message || e).slice(0, 160)}`);
+          }
+        }
+        return { success: true, page, has_more: !!res.pagination?.has_more, seen: (res.workouts || []).length, ...counts, errors };
+      }
+      case 'wodifyImportDone': {
+        await audit(env, { actor: user.email, action: 'wodify_import', target: 'Workout', detail: String(p.summary || '').slice(0, 300) });
+        return { success: true };
+      }
+      case 'wodifySaveSync': {
+        const ids = (Array.isArray(p.program_ids) ? p.program_ids : []).map(Number).filter((x) => x > 0).slice(0, 50);
+        const s = { enabled: p.enabled === true && ids.length > 0, program_ids: ids };
+        await setState(env, 'wodify_sync', JSON.stringify(s));
+        await audit(env, { actor: user.email, action: 'wodify_sync_settings', target: 'Workout', detail: `${s.enabled ? 'on' : 'off'}: ${ids.join(',')}` });
+        return { success: true, sync: s };
+      }
+      case 'wodifySyncNow': {
+        return { success: true, result: await runWodifySync(env) };
+      }
+      default:
+        return { success: false, error: 'Unknown function.' };
+    }
+  } catch (e) {
+    return { success: false, error: String(e?.message || e).slice(0, 300) };
+  }
+}
+// ===== end Wodify programming import =====
+
 async function runFunction(name, payload, ctx) {
   const { env, user, url } = ctx;
   switch (name) {
@@ -6903,6 +7176,10 @@ async function runFunction(name, payload, ctx) {
     case 'chatMute': case 'chatLeave': case 'chatUpdateGroup': case 'chatSettings': case 'chatReport': case 'chatReports': case 'chatResolveReport':
       return runChatFunction(name, payload, ctx);
     // ===== end Messaging (cases) =====
+    // ===== Wodify import (cases) =====
+    case 'wodifyPrograms': case 'wodifyImportPage': case 'wodifyImportDone': case 'wodifySaveSync': case 'wodifySyncNow':
+      return runWodifyFunction(name, payload, ctx);
+    // ===== end Wodify import (cases) =====
 
     // ===== Scheduling: REMIND (cases) =====
     case 'getReminderPrefs': case 'saveReminderPrefs': case 'calendarFeedLink': case 'resetCalendarFeed':
@@ -9622,6 +9899,8 @@ export async function onRequest(context) {
       const scheduleReminders = await runScheduleReminders(env).catch((e) => ({ success: false, error: String(e?.message || e).slice(0, 200) })); // Scheduling: REMIND
       if (scheduleReminders?.success === false) await recordError(env, { source: 'job', message: scheduleReminders.error, page: 'schedule reminders' }); // Scheduling: REMIND
       const billingRules = await runBillingRenewals(env).catch((e) => ({ success: false, error: String(e?.message || e).slice(0, 200) })); // Phase 4: RULES
+      const wodify = await runWodifySync(env).catch((e) => ({ success: false, error: String(e?.message || e).slice(0, 200) })); // Wodify import
+      if (wodify?.success === false) await recordError(env, { source: 'job', message: wodify.error, page: 'wodify sync' });
       await setState(env, 'cron_last_ok', 'ok');
       return json({ ...programs, classes, reminders, billingRules, scheduleReminders });
     }
