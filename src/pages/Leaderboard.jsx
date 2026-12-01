@@ -5,7 +5,7 @@ import { ArrowLeft, Loader2, Monitor, Trophy } from "lucide-react";
 import { createPageUrl } from "@/utils";
 import { fromKey, todayKey } from "@/lib/programs";
 import { Input } from "@/components/ui/input";
-import { DIVISIONS, leaderboard, mainSection, scoredSections, todayWorkout, workoutsOf } from "@/lib/scores";
+import { RX_CHOICES, leaderboard, mainSection, scoredSections, todayWorkout, workoutsOf } from "@/lib/scores";
 
 const TV_REFRESH_MS = 30000;
 const TV_ROTATE_MS = 20000;
@@ -58,7 +58,8 @@ export default function Leaderboard() {
   const [date, setDate] = useState(params.get("date") || todayKey());
   const [workoutId, setWorkoutId] = useState(params.get("workout_id") || null);
   const [sectionId, setSectionId] = useState(params.get("section_id") || null);
-  const [division, setDivision] = useState(params.get("division") || null);
+  const [levelId, setLevelId] = useState(params.get("level") || null);
+  const [rx, setRx] = useState(params.get("rx") === "1" ? true : params.get("rx") === "0" ? false : null);
 
   // The day's workouts, for the pickers (and to find today's main metcon).
   const day = useQuery({
@@ -73,8 +74,8 @@ export default function Leaderboard() {
   const activeSectionId = sectionId || mainSection(workout)?.id || null;
 
   const board = useQuery({
-    queryKey: ["leaderboard", activeWorkoutId, activeSectionId, division || "all"],
-    queryFn: () => leaderboard({ workout_id: activeWorkoutId, section_id: activeSectionId, division }),
+    queryKey: ["leaderboard", activeWorkoutId, activeSectionId, levelId || "all", String(rx)],
+    queryFn: () => leaderboard({ workout_id: activeWorkoutId, section_id: activeSectionId, level_id: levelId, rx }),
     enabled: !!activeWorkoutId,
     retry: false,
     placeholderData: (prev) => prev,
@@ -89,10 +90,11 @@ export default function Leaderboard() {
     const next = new URLSearchParams();
     if (activeWorkoutId) next.set("workout_id", activeWorkoutId);
     if (shownSection) next.set("section_id", shownSection);
-    if (division) next.set("division", division);
+    if (levelId) next.set("level", levelId);
+    if (rx !== null) next.set("rx", rx ? "1" : "0");
     if (tv) next.set("tv", "1");
     if (next.toString() !== params.toString()) setParams(next, { replace: true });
-  }, [activeWorkoutId, shownSection, division, tv, params, setParams]);
+  }, [activeWorkoutId, shownSection, levelId, rx, tv, params, setParams]);
 
   // Big screen: step through the day's scored parts.
   useEffect(() => {
@@ -192,8 +194,9 @@ export default function Leaderboard() {
           </div>
         )}
         <div className="flex gap-2 overflow-x-auto no-scrollbar pb-1">
-          <Pill active={!division} onClick={() => setDivision(null)}>All</Pill>
-          {DIVISIONS.map((d) => <Pill key={d.id} active={division === d.id} onClick={() => setDivision(d.id)}>{d.label}</Pill>)}
+          <Pill active={!levelId && rx === null} onClick={() => { setLevelId(null); setRx(null); }}>All</Pill>
+          {(data?.levels || []).map((l) => <Pill key={l.id} active={levelId === l.id} onClick={() => setLevelId(levelId === l.id ? null : l.id)}>{l.name}</Pill>)}
+          {RX_CHOICES.map((c) => <Pill key={String(c.id)} active={rx === c.id} onClick={() => setRx(rx === c.id ? null : c.id)}>{c.label}</Pill>)}
         </div>
       </div>
 

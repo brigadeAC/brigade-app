@@ -363,7 +363,7 @@ export default function MyLifts() {
                     <div className="flex-1 min-w-0">
                       <div className="font-medium">{b.name}</div>
                       <div className="text-xs text-muted-foreground">
-                        {shortDate(b.best.date)}{b.best.division ? ` · ${b.best.division === "rx_plus" ? "Rx+" : b.best.division === "rx" ? "Rx" : "Scaled"}` : ""} · done {b.count}×
+                        {shortDate(b.best.date)}{b.best.label ? ` · ${b.best.label}` : ""} · done {b.count}×
                       </div>
                     </div>
                     <div className="font-semibold">{fmtScoreValue(b.best.value, b.scoring)}</div>

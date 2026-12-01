@@ -8,8 +8,9 @@ import { Textarea } from "@/components/ui/textarea";
 import { Label } from "@/components/ui/label";
 import { Badge } from "@/components/ui/badge";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
-import { ArrowDown, ArrowUp, ChevronLeft, ChevronRight, Copy, Download, Loader2, Plus, Settings2, Trash2, X } from "lucide-react";
+import { ArrowDown, ArrowUp, ChevronLeft, ChevronRight, Copy, Download, Layers, Loader2, Plus, Settings2, Trash2, X } from "lucide-react";
 import WodifyImport from "@/components/workouts/WodifyImport";
+import WorkoutLevels from "@/components/workouts/WorkoutLevels";
 import { toast } from "sonner";
 import { todayKey, addDays, fromKey } from "@/lib/programs";
 import { errorMessage } from "@/components/classes/coach/api";
@@ -92,6 +93,15 @@ function SectionCard({ section, index, count, lib, onChange, onMove, onRemove })
     onChange({ ...section, benchmark_id: b.id, title: b.name, description: b.description || "", scoring: { ...b.scoring } });
   };
   const capMin = section.scoring?.time_cap_sec ? section.scoring.time_cap_sec / 60 : "";
+  const levels = lib.level_config?.levels || [];
+  const scoredType = !["none", "check", undefined].includes(section.scoring?.type);
+  const versions = section.versions || {};
+  const [showVersions, setShowVersions] = useState(Object.keys(versions).length > 0);
+  const setVersion = (id, text) => {
+    const next = { ...versions, [id]: text };
+    if (!text) delete next[id];
+    onChange({ ...section, versions: Object.keys(next).length ? next : undefined });
+  };
   return (
     <div className="rounded-xl border border-border bg-card p-3 space-y-3">
       <div className="flex items-center gap-2">
@@ -142,6 +152,25 @@ function SectionCard({ section, index, count, lib, onChange, onMove, onRemove })
           </div>
         )}
       </div>
+      {scoredType && (
+        <label className="flex items-center gap-2 text-sm text-foreground">
+          <input type="checkbox" checked={section.scoring?.rx !== false} onChange={(e) => setScoring("rx", e.target.checked ? undefined : false)} />
+          Ask members Rx (as written) or Modified
+        </label>
+      )}
+      {levels.length > 0 && (
+        <div className="space-y-2">
+          <button type="button" className="text-xs font-medium text-primary underline" onClick={() => setShowVersions((v) => !v)}>
+            {showVersions ? "Hide version text" : `Write each version separately (${levels.map((l) => l.name).join(", ")})`}
+          </button>
+          {showVersions && levels.map((l) => (
+            <div key={l.id} className="space-y-1">
+              <Label className="text-xs">{l.name}{l.note ? ` · ${l.note}` : ""}</Label>
+              <Textarea rows={3} value={versions[l.id] || ""} onChange={(e) => setVersion(l.id, e.target.value)} placeholder={`What ${l.name} does (leave empty to show the main text)`} />
+            </div>
+          ))}
+        </div>
+      )}
       <div className="space-y-1.5">
         <Label className="text-xs">Movements{section.kind === "strength" ? " (the first one is the lift)" : ""}</Label>
         <MovementPicker movements={lib.movements} value={section.movement_ids || []} onChange={(v) => set("movement_ids", v)} />
@@ -363,6 +392,7 @@ export default function DailyWorkouts() {
   const [copying, setCopying] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [wodifyOpen, setWodifyOpen] = useState(false);
+  const [levelsOpen, setLevelsOpen] = useState(false);
   const [typeFilter, setTypeFilter] = useState("all");
   const refresh = () => qc.invalidateQueries({ queryKey: ["dailyWorkouts"] });
 
@@ -376,6 +406,7 @@ export default function DailyWorkouts() {
           <p className="text-sm text-muted-foreground">Write each day&apos;s class workout. Members see it once it&apos;s published.</p>
         </div>
         <div className="flex gap-2">
+          {(canEdit || canSettings) && <Button variant="outline" size="sm" className="gap-1.5" onClick={() => setLevelsOpen(true)}><Layers className="w-4 h-4" /> Versions</Button>}
           {isAdmin && <Button variant="outline" size="sm" className="gap-1.5" onClick={() => setWodifyOpen(true)}><Download className="w-4 h-4" /> Import from Wodify</Button>}
           {canSettings && <Button variant="outline" size="sm" className="gap-1.5" onClick={() => setSettingsOpen(true)}><Settings2 className="w-4 h-4" /> Publish time</Button>}
           {canEdit && <Button variant="outline" size="sm" className="gap-1.5" onClick={() => setCopying(true)} disabled={!workouts.length}><Copy className="w-4 h-4" /> Copy week forward</Button>}
@@ -436,6 +467,7 @@ export default function DailyWorkouts() {
           onSaved={() => { setEditing(null); refresh(); }}
         />
       )}
+      {(canEdit || canSettings) && <WorkoutLevels open={levelsOpen} onOpenChange={setLevelsOpen} classTypes={classTypes} onSaved={() => qc.invalidateQueries({ queryKey: ["workoutLibrary"] })} />}
       {isAdmin && <WodifyImport open={wodifyOpen} onOpenChange={setWodifyOpen} onImported={() => { refresh(); qc.invalidateQueries({ queryKey: ["classTypes"] }); }} />}
       {copying && <CopyDialog weekStart={weekStart} onClose={() => setCopying(false)} onDone={(to) => { setCopying(false); refresh(); setWeekStart(mondayOf(to)); }} />}
       {settingsOpen && (

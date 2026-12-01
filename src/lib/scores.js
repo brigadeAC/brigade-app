@@ -17,18 +17,27 @@ const forChild = (clientId) => (clientId ? { client_id: clientId } : {});
 export const todayWorkout = ({ date }) => call("todayWorkout", { date });
 export const logScore = (payload) => call("logScore", payload);
 export const deleteScore = (score_id) => call("deleteScore", { score_id });
-export const leaderboard = ({ workout_id, section_id, division }) => call("leaderboard", { workout_id, section_id, ...(division ? { division } : {}) });
+export const leaderboard = ({ workout_id, section_id, level_id, rx }) => call("leaderboard", {
+  workout_id, section_id, ...(level_id ? { level_id } : {}), ...(rx === true || rx === false ? { rx } : {}),
+});
 export const myScores = ({ from, to, client_id } = {}) => call("myScores", { from, to, ...forChild(client_id) });
 export const weeklyStreak = ({ client_id } = {}) => call("weeklyStreak", forChild(client_id));
 
 // todayWorkout may answer { workouts: [...] } or { workout }.
 export const workoutsOf = (d) => (Array.isArray(d?.workouts) ? d.workouts : d?.workout ? [d.workout] : []);
 
-export const DIVISIONS = [
-  { id: "rx", label: "Rx" },
-  { id: "rx_plus", label: "Rx+" },
-  { id: "scaled", label: "Scaled" },
+// Done as written, or changed. Every version (Freedom, Liberty…) can be either.
+export const RX_CHOICES = [
+  { id: true, label: "Rx", hint: "As written" },
+  { id: false, label: "Modified", hint: "Changed something" },
 ];
+export const asksRx = (section) => section?.scoring?.rx !== false && section?.scoring?.type !== "check";
+
+// The member's usual version, remembered on this device.
+const LEVEL_KEY = "workout_level";
+export const savedLevel = () => { try { return localStorage.getItem(LEVEL_KEY) || null; } catch { return null; } };
+export const saveLevel = (id) => { try { if (id) localStorage.setItem(LEVEL_KEY, id); } catch { /* private mode */ } };
+export const pickLevel = (levels, preferred) => (levels?.length ? (levels.find((l) => l.id === preferred) || levels.find((l) => l.id === savedLevel()) || null)?.id || null : null);
 
 export const SCORED_TYPES = ["time", "rounds_reps", "load", "reps", "distance", "calories", "check"];
 export const isScored = (section) => SCORED_TYPES.includes(section?.scoring?.type);

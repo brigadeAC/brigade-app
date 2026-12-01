@@ -946,7 +946,18 @@ function normalizeScoring(s) {
   if (SCORING_UNITS.has(src.unit)) out.unit = src.unit;
   const rpr = Number(src.reps_per_round);
   if (type === 'rounds_reps' && Number.isFinite(rpr) && rpr > 0) out.reps_per_round = Math.round(rpr);
+  if (src.rx === false || type === 'check' || type === 'none') out.rx = false; // ask Rx / Modified? (default yes on scored parts)
   return out;
+}
+// Per-version text for a part: { level_id: "what this version does" }.
+function normalizeVersions(v) {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return undefined;
+  const out = {};
+  for (const [k, text] of Object.entries(v).slice(0, 10)) {
+    const t = String(text || '').trim().slice(0, 5000);
+    if (t && /^[\w-]{1,40}$/.test(k)) out[k] = t;
+  }
+  return Object.keys(out).length ? out : undefined;
 }
 function normalizeSections(list) {
   const used = new Set();
@@ -962,9 +973,75 @@ function normalizeSections(list) {
       scoring: normalizeScoring(s?.scoring),
       movement_ids: (Array.isArray(s?.movement_ids) ? s.movement_ids : []).filter((x) => typeof x === 'string' && x).slice(0, 30),
       benchmark_id: typeof s?.benchmark_id === 'string' && s.benchmark_id ? s.benchmark_id : null,
+      ...(normalizeVersions(s?.versions) ? { versions: normalizeVersions(s.versions) } : {}),
     };
   });
 }
+
+// ===== Workout versions (levels) =====
+// The gym names its versions of a workout, hardest first (Mayhem: Freedom,
+// Independence, Liberty). Each program (class type) uses some, all or none of
+// them. A score records which version (level_id) and whether it was done as
+// written (rx: true = Rx, false = Modified). Stored in app_state.
+const DEFAULT_WORKOUT_LEVELS = [
+  { id: 'freedom', name: 'Freedom', note: 'Advanced' },
+  { id: 'independence', name: 'Independence', note: 'Intermediate' },
+  { id: 'liberty', name: 'Liberty', note: 'Beginner' },
+];
+async function workoutLevelConfig(env) {
+  const row = await getState(env, 'workout_levels');
+  let cfg = null;
+  try { cfg = row?.value ? JSON.parse(row.value) : null; } catch { cfg = null; }
+  return {
+    levels: Array.isArray(cfg?.levels) ? cfg.levels : DEFAULT_WORKOUT_LEVELS,
+    class_types: cfg?.class_types && typeof cfg.class_types === 'object' ? cfg.class_types : {},
+    saved: !!cfg,
+  };
+}
+// The versions a workout offers (its program's choice), in order.
+function levelsForWorkout(cfg, workout) {
+  const ids = cfg.class_types[workout?.class_type_id || '_general'];
+  if (!Array.isArray(ids)) return [];
+  return cfg.levels.filter((l) => ids.includes(l.id));
+}
+const LEGACY_DIVISION = { rx_plus: { rx: true, label: 'Rx+' }, rx: { rx: true, label: 'Rx' }, scaled: { rx: false, label: 'Modified' } };
+// "Freedom · Rx", "Liberty · Modified", "Rx".
+function scoreLevelLabel(score, cfg) {
+  const lvl = score?.level_id ? cfg.levels.find((l) => l.id === score.level_id) : null;
+  const rx = score?.rx === true ? 'Rx' : score?.rx === false ? 'Modified' : null;
+  if (lvl || rx) return [lvl?.name, rx].filter(Boolean).join(' · ');
+  return LEGACY_DIVISION[score?.division]?.label || '';
+}
+// Sort key: version order first (unknown last), then Rx before Modified.
+function scoreTierKey(score, cfg) {
+  const i = score?.level_id ? cfg.levels.findIndex((l) => l.id === score.level_id) : -1;
+  const lvl = i < 0 ? (score?.division === 'rx_plus' ? -1 : 50) : i;
+  const rx = score?.rx === true || (score?.rx == null && score?.division !== 'scaled' && score?.division) ? 0 : 1;
+  return lvl * 2 + rx;
+}
+async function saveWorkoutLevels(env, user, p) {
+  if (!can(user, 'settings.manage') && !can(user, 'programs.manage')) return NO_PERMISSION;
+  const seen = new Set();
+  const levels = (Array.isArray(p.levels) ? p.levels : []).slice(0, 8).map((l, i) => {
+    let id = String(l?.id || '').trim().toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-|-$/g, '').slice(0, 30);
+    if (!id) id = String(l?.name || `level-${i + 1}`).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 30) || `level-${i + 1}`;
+    while (seen.has(id)) id = `${id}-${i + 1}`;
+    seen.add(id);
+    const aliases = (Array.isArray(l?.aliases) ? l.aliases : String(l?.aliases || '').split(','))
+      .map((a) => String(a).trim().slice(0, 40)).filter(Boolean).slice(0, 8);
+    return { id, name: String(l?.name || '').trim().slice(0, 40), note: String(l?.note || '').trim().slice(0, 60), aliases };
+  }).filter((l) => l.name);
+  const ids = new Set(levels.map((l) => l.id));
+  const class_types = {};
+  for (const [ct, list] of Object.entries(p.class_types && typeof p.class_types === 'object' ? p.class_types : {})) {
+    if (!/^[\w-]{1,60}$/.test(ct)) continue;
+    class_types[ct] = (Array.isArray(list) ? list : []).filter((x) => ids.has(x));
+  }
+  await setState(env, 'workout_levels', JSON.stringify({ levels, class_types }));
+  await audit(env, { actor: user.email, action: 'workout_levels_saved', target: 'GymSettings', detail: levels.map((l) => l.name).join(', ') });
+  return { success: true, ...(await workoutLevelConfig(env)) };
+}
+// ===== end Workout versions =====
 const toIsoOrNull = (v) => {
   if (v === null || v === undefined || v === '') return null;
   const t = Date.parse(v);
@@ -1102,7 +1179,7 @@ async function workoutFunction(name, payload, user, env) {
       const movements = await selectEntities(env, 'Movement');
       const benchmarks = await selectEntities(env, 'Benchmark');
       const byName = (a, b) => String(a.name).localeCompare(String(b.name));
-      return { success: true, movements: movements.sort(byName), benchmarks: benchmarks.sort(byName), publish_defaults: await workoutPublishDefaults(env) };
+      return { success: true, movements: movements.sort(byName), benchmarks: benchmarks.sort(byName), publish_defaults: await workoutPublishDefaults(env), level_config: await workoutLevelConfig(env) };
     }
     case 'listWorkouts': {
       const from = isDateKey(p.from) ? p.from : programToday();
@@ -1207,7 +1284,8 @@ async function workoutFunction(name, payload, user, env) {
       } else {
         picked = all.sort((a, b) => (a.class_type_id ? 1 : 0) - (b.class_type_id ? 1 : 0));
       }
-      picked = picked.map((w) => workoutFor(user, w));
+      const lc = await workoutLevelConfig(env);
+      picked = picked.map((w) => ({ ...workoutFor(user, w), levels: levelsForWorkout(lc, w) }));
       return { success: true, date, workouts: picked, ...(await workoutRefs(env, picked)) };
     }
     default:
@@ -3157,7 +3235,8 @@ async function liftBenchmarkRows(env, clientIds) {
     .filter(({ score, section }) => section.benchmark_id && Number.isFinite(Number(score.sort_value)))
     .map(({ score, workout, section }) => ({
       id: score.id, benchmark_id: section.benchmark_id, date: score.date || workout.date, sort_value: Number(score.sort_value),
-      value: score.value || {}, division: score.division || null, scoring: section.scoring || null, is_pr: !!score.is_pr,
+      value: score.value || {}, division: score.division || null, level_id: score.level_id || null, rx: score.rx ?? LEGACY_DIVISION[score.division]?.rx ?? null,
+      scoring: section.scoring || null, is_pr: !!score.is_pr,
       lower_is_better: section.scoring?.lower_is_better ?? section.scoring?.type === 'time', title: section.title || workout.title || '',
     }));
 }
@@ -3168,7 +3247,7 @@ async function liftBenchmarkRows(env, clientIds) {
 // saved (exclude_id) is ignored. A first-ever result is not a PR (nothing to
 // beat yet); it becomes the baseline. -> { is_pr, previous } (previous in the
 // new result's unit for lifts, as a sort_value for benchmarks).
-async function checkPr(env, { client_id, movement_id, load, reps, scoring, sort_value, benchmark_id, workout_id, section_id, exclude_id, unit } = {}) {
+async function checkPr(env, { client_id, movement_id, load, reps, scoring, sort_value, benchmark_id, workout_id, section_id, exclude_id, unit, level_id, rx } = {}) {
   const none = { is_pr: false, previous: null };
   if (!client_id) return none;
   let section = null;
@@ -3196,7 +3275,9 @@ async function checkPr(env, { client_id, movement_id, load, reps, scoring, sort_
     const bs = b?.scoring || sc;
     lower = bs?.lower_is_better ?? bs?.type === 'time';
   }
-  const prev = (await liftBenchmarkRows(env, [client_id])).filter((x) => x.benchmark_id === bench && x.id !== exclude_id);
+  // Workout PRs only compare the same version done the same way (Rx or Modified).
+  const sameWay = (x) => (level_id === undefined || (x.level_id || null) === (level_id || null)) && (rx === undefined || rx === null || x.rx === rx);
+  const prev = (await liftBenchmarkRows(env, [client_id])).filter((x) => x.benchmark_id === bench && x.id !== exclude_id && sameWay(x));
   if (!prev.length) return none;
   const best = lower ? Math.min(...prev.map((x) => x.sort_value)) : Math.max(...prev.map((x) => x.sort_value));
   return { is_pr: lower ? sv < best : sv > best, previous: best };
@@ -3309,6 +3390,7 @@ async function runLiftsFunction(name, payload, ctx) {
         movement_id: id, name: moves.get(id)?.name || 'Lift', count: list.length, last_date: list[0].date, ...liftSummary(list),
       })).sort((a, b) => a.name.localeCompare(b.name));
       const bench = await liftBenchmarkRows(env, who.clientIds);
+      const lvlCfg = await workoutLevelConfig(env);
       const byBench = new Map();
       for (const r of bench) {
         const cur = byBench.get(r.benchmark_id);
@@ -3319,7 +3401,7 @@ async function runLiftsFunction(name, payload, ctx) {
       const names = await liftNames(env, 'Benchmark', [...byBench.keys()]);
       const benchmarks = [...byBench.entries()].map(([id, { best, count }]) => ({
         benchmark_id: id, name: names.get(id)?.name || best.title || 'Benchmark', count,
-        best: { value: best.value, sort_value: best.sort_value, date: best.date, division: best.division },
+        best: { value: best.value, sort_value: best.sort_value, date: best.date, division: best.division, label: scoreLevelLabel(best, lvlCfg) },
         scoring: names.get(id)?.scoring || best.scoring, lower_is_better: best.lower_is_better,
       })).sort((a, b) => a.name.localeCompare(b.name));
       return { success: true, lifts, benchmarks };
@@ -5487,8 +5569,34 @@ function wodifyKind(name, header, scoring, componentType) {
   return byName(String(header || '').toLowerCase()) || 'other';
 }
 
+// Split a part's text into the gym's versions when it lists them, e.g.
+// "Freedom (RX) ... Independence (Intermediate) ... Liberty (Beginner) ...".
+// Each version gets its own heading line and what follows, up to the next one.
+function wodifySplitVersions(text, levels) {
+  if (!text || !levels?.length) return undefined;
+  const lines = text.split('\n');
+  // Every way a version is written (its name and "also written as"), longest first,
+  // so "Perform (RX+)" wins over "Perform (RX)".
+  const names = levels.flatMap((lv) => [lv.name, ...(lv.aliases || [])].map((n) => ({ n: n.toLowerCase().trim(), id: lv.id })))
+    .filter((x) => x.n).sort((a, b) => b.n.length - a.n.length);
+  const marks = [];
+  lines.forEach((line, i) => {
+    const l = line.replace(/^[\s•*-]+/, '').toLowerCase();
+    const hit = names.find((x) => l.startsWith(x.n) && !/[a-z0-9]/.test(l.charAt(x.n.length)));
+    if (hit) marks.push({ i, id: hit.id });
+  });
+  if (new Set(marks.map((m) => m.id)).size < 2) return undefined;
+  const out = {};
+  marks.forEach((m, k) => {
+    const end = k + 1 < marks.length ? marks[k + 1].i : lines.length;
+    const chunk = lines.slice(m.i, end).join('\n').trim();
+    out[m.id] = out[m.id] ? `${out[m.id]}\n\n${chunk}` : chunk;
+  });
+  return out;
+}
+
 // One Wodify workout (from GET /workouts/{id}) -> the app's Workout fields.
-function wodifyToWorkout(w) {
+function wodifyToWorkout(w, levels = []) {
   const sections = [];
   let header = '';
   const comps = [...(w.workout_components || [])].sort((a, b) => (a.order || 0) - (b.order || 0));
@@ -5507,12 +5615,15 @@ function wodifyToWorkout(w) {
     }
     const onlyVideo = !c.name && !c.component && !c.description && parts.length && parts.every((x) => x.startsWith('Video:'));
     const title = String(c.name || c.component || (onlyVideo ? 'Video' : header) || 'Part').slice(0, 200);
+    const description = parts.filter(Boolean).join('\n\n');
+    const versions = wodifySplitVersions(description, levels);
     sections.push({
+      ...(versions ? { versions } : {}),
       id: `w${c.id}`,
       kind: wodifyKind(title, header, scoring, c.component_type),
       title,
-      description: parts.filter(Boolean).join('\n\n'),
-      scoring,
+      description,
+      scoring: { ...scoring, ...(!c.scaling_id || /none/i.test(c.scaling || '') ? { rx: false } : {}) },
       movement_ids: [],
       benchmark_id: null,
     });
@@ -5557,7 +5668,7 @@ async function wodifySaveWorkout(env, detail, program, user, cache) {
   if (slot && !slot.wodify_id) return 'kept';
   if (slot && slot.wodify_updated === updated && slot.date === detail.date) return 'unchanged';
   const data = {
-    date: detail.date, class_type_id: type.id, ...wodifyToWorkout(detail),
+    date: detail.date, class_type_id: type.id, ...wodifyToWorkout(detail, (await workoutLevelConfig(env)).levels),
     source: 'wodify', wodify_id: detail.id, wodify_program_id: program.id, wodify_updated: updated,
     wodify_copied_from: detail.copied_from_workout || null,
   };
@@ -7153,6 +7264,12 @@ async function runFunction(name, payload, ctx) {
     case 'copyWorkouts':
     case 'todayWorkout':
       return workoutFunction(name, payload, user, env);
+    case 'workoutLevels':
+      if (!user) return { success: false, error: 'Please sign in.' };
+      return { success: true, ...(await workoutLevelConfig(env)) };
+    case 'saveWorkoutLevels':
+      if (!user) return { success: false, error: 'Please sign in.' };
+      return saveWorkoutLevels(env, user, payload || {});
     // ===== end Phase 3: editor (cases) =====
     // ===== Phase 4: RULES (cases) =====
     case 'agreementText': case 'saveAgreementText': case 'signAgreement': case 'checkAgreement':
@@ -7333,7 +7450,7 @@ async function canEditScore(env, user, score) {
   return (await actableClientIds(env, user)).includes(score.client_id);
 }
 
-const scoreOut = (score, section) => ({ ...score, display: scoreDisplay(section?.scoring, score.value), division_label: SCORE_DIVISION_LABEL[score.division] || '' });
+const scoreOut = (score, section, cfg = { levels: [] }) => ({ ...score, display: scoreDisplay(section?.scoring, score.value), division_label: scoreLevelLabel(score, cfg) });
 
 async function logScore(env, user, payload) {
   const workout = await getEntityById(env, 'Workout', payload?.workout_id);
@@ -7345,8 +7462,21 @@ async function logScore(env, user, payload) {
   const t = await scoreTarget(env, user, payload?.client_id);
   if (t.denied) return t.denied;
   const { who } = t;
-  const division = SCORE_DIVISIONS.includes(payload?.division) ? payload.division : null;
-  if (!division) return { success: false, error: 'Pick Rx, Rx+ or Scaled.' };
+  const lc = await workoutLevelConfig(env);
+  const offered = levelsForWorkout(lc, workout);
+  let levelId = null;
+  if (offered.length) {
+    levelId = offered.some((l) => l.id === payload?.level_id) ? payload.level_id : null;
+    if (!levelId) return { success: false, error: `Pick which version you did: ${offered.map((l) => l.name).join(', ')}.`, code: 'bad_level' };
+  }
+  const asksRx = section.scoring?.rx !== false;
+  let rx = null;
+  if (asksRx) {
+    if (payload?.rx === true || payload?.rx === false) rx = payload.rx;
+    else if (LEGACY_DIVISION[payload?.division]) rx = LEGACY_DIVISION[payload.division].rx;
+    if (rx === null) return { success: false, error: 'Pick Rx (as written) or Modified.', code: 'bad_rx' };
+  }
+  const division = rx === null ? null : rx ? 'rx' : 'scaled'; // kept for older screens
   const norm = normalizeScoreValue(section.scoring, payload?.value);
   if (norm.error) return { success: false, error: norm.error, code: 'bad_value' };
   const comment = String(payload?.comment ?? '').trim().slice(0, SCORE_COMMENT_MAX);
@@ -7359,7 +7489,7 @@ async function logScore(env, user, payload) {
   const fields = {
     workout_id: workout.id, section_id: section.id, date: workout.date,
     client_id: clientId, user_email: who.client.email || existing?.user_email || null,
-    division, value: norm.value, sort_value: norm.sort_value, comment, is_pr: false,
+    division, level_id: levelId, rx, value: norm.value, sort_value: norm.sort_value, comment, is_pr: false,
   };
   let pr = null;
   if (typeof checkPr === 'function') {
@@ -7369,6 +7499,7 @@ async function logScore(env, user, payload) {
         client_id: clientId, movement_id: section.kind === 'strength' ? (section.movement_ids || [])[0] || null : null,
         load: norm.value.load ?? null, unit: norm.value.unit || section.scoring?.unit || null, reps: norm.value.reps ?? null, scoring: section.scoring, sort_value: norm.sort_value,
         benchmark_id: section.benchmark_id || null, workout_id: workout.id, section_id: section.id, exclude_id: existing?.id || null,
+        level_id: levelId, rx,
       });
       fields.is_pr = !!pr?.is_pr;
     } catch (e) {
@@ -7393,7 +7524,7 @@ async function logScore(env, user, payload) {
   if (isStaff(user) || who.guardianId) {
     await audit(env, { actor: user.email, action: existing ? 'score_updated' : 'score_logged', target: 'WorkoutScore', targetId: score.id, detail: `for ${who.client.full_name || clientId}`, request: null });
   }
-  return { success: true, score: scoreOut(score, section), pr: !!fields.is_pr, previous: pr?.previous ?? null, updated: !!existing };
+  return { success: true, score: { ...scoreOut(score, section), division_label: scoreLevelLabel(score, lc) }, pr: !!fields.is_pr, previous: pr?.previous ?? null, updated: !!existing };
 }
 
 async function deleteScore(env, user, payload) {
@@ -7424,30 +7555,36 @@ async function leaderboard(env, user, payload) {
   const clients = clientIds.length ? await selectEntities(env, 'Client', `id IN (${inList(clientIds)})`, clientIds) : [];
   const byId = Object.fromEntries(clients.map((c) => [c.id, c]));
   const mine = new Set(staffView ? [] : await actableClientIds(env, user));
+  const lc = await workoutLevelConfig(env);
   const division = SCORE_DIVISIONS.includes(payload?.division) ? payload.division : null;
+  const levelFilter = payload?.level_id ? String(payload.level_id) : null;
+  const rxFilter = payload?.rx === true || payload?.rx === false ? payload.rx : null;
   const gender = payload?.gender ? String(payload.gender).toLowerCase() : null;
   const lower = section.scoring?.lower_is_better === true || (section.scoring?.lower_is_better === undefined && section.scoring?.type === 'time');
-  const tier = (d) => { const i = SCORE_DIVISIONS.indexOf(d); return i < 0 ? 9 : i; };
+  const rxOf = (s) => (s.rx === true || s.rx === false ? s.rx : LEGACY_DIVISION[s.division]?.rx ?? null);
   const list = scores
     .filter((s) => !division || s.division === division)
+    .filter((s) => !levelFilter || s.level_id === levelFilter)
+    .filter((s) => rxFilter === null || rxOf(s) === rxFilter)
     .filter((s) => !gender || String(byId[s.client_id]?.gender || '').toLowerCase() === gender)
-    // Rx+ above Rx above Scaled, then by score; ties go to whoever logged first.
-    .sort((a, b) => tier(a.division) - tier(b.division)
+    // Hardest version first, Rx above Modified, then by score; ties go to whoever logged first.
+    .sort((a, b) => scoreTierKey(a, lc) - scoreTierKey(b, lc)
       || (lower ? a.sort_value - b.sort_value : b.sort_value - a.sort_value)
       || String(a.created_date).localeCompare(String(b.created_date)));
   let rank = 0;
   const rows = list.map((s, i) => {
     const prev = list[i - 1];
-    if (!prev || prev.division !== s.division || prev.sort_value !== s.sort_value) rank = i + 1;
+    if (!prev || scoreTierKey(prev, lc) !== scoreTierKey(s, lc) || prev.sort_value !== s.sort_value) rank = i + 1;
     return {
       rank, score_id: s.id, name: shortName(byId[s.client_id]?.full_name),
-      division: s.division, division_label: SCORE_DIVISION_LABEL[s.division] || '', display: scoreDisplay(section.scoring, s.value),
+      division: s.division, level_id: s.level_id || null, rx: rxOf(s), division_label: scoreLevelLabel(s, lc), display: scoreDisplay(section.scoring, s.value),
       comment: s.comment || '', is_pr: !!s.is_pr, mine: mine.has(s.client_id),
     };
   });
   return {
     success: true, ...head,
-    section: { id: section.id, kind: section.kind, title: section.title || '', description: section.description || '', scoring: section.scoring },
+    section: { id: section.id, kind: section.kind, title: section.title || '', description: section.description || '', scoring: section.scoring, versions: section.versions || null },
+    levels: levelsForWorkout(lc, workout),
     rows,
   };
 }
@@ -7466,12 +7603,13 @@ async function myScores(env, user, payload) {
   const wIds = [...new Set(scores.map((s) => s.workout_id))];
   const workouts = wIds.length ? await selectEntities(env, 'Workout', `id IN (${inList(wIds)})`, wIds) : [];
   const wById = Object.fromEntries(workouts.map((w) => [w.id, w]));
+  const lcMine = await workoutLevelConfig(env);
   return {
     success: true,
     scores: scores.map((s) => {
       const w = wById[s.workout_id];
       const sec = scoreSection(w, s.section_id);
-      return { ...scoreOut(s, sec), workout_title: w?.title || '', section_title: sec?.title || '', section_kind: sec?.kind || '' };
+      return { ...scoreOut(s, sec, lcMine), workout_title: w?.title || '', section_title: sec?.title || '', section_kind: sec?.kind || '' };
     }).sort((a, b) => b.date.localeCompare(a.date) || String(b.created_date).localeCompare(String(a.created_date))),
   };
 }

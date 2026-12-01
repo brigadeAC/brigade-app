@@ -132,22 +132,49 @@ test('sort_value: time, capped time, rounds + reps and load', async () => {
   assert.equal((await log(m.cal, wod, 's3', { seconds: 200 }, { division: 'beast' })).success, false, 'unknown division');
 });
 
-test('leaderboard ranks by score, Rx+ then Rx then Scaled, and filters by division', async () => {
-  // s3 now: ava 4:05 Rx, ben capped 40 Rx, cal capped 60 Rx. Add a scaled and an Rx+ score.
+test('leaderboard ranks by version, then Rx before Modified, then score; filters by version and Rx', async () => {
+  // s3 now: ava 4:05 Rx, ben capped 40 Rx, cal capped 60 Rx (logged before versions were set up).
+  const cfg = await api.fn('saveWorkoutLevels', {
+    levels: [{ id: 'freedom', name: 'Freedom', note: 'Advanced' }, { id: 'independence', name: 'Independence' }, { id: 'liberty', name: 'Liberty', note: 'Beginner' }],
+    class_types: { _general: ['freedom', 'liberty'] },
+  }, coach.token);
+  assert.equal(cfg.success, true, cfg.error);
   await addMember('dee', 'Vance');
   await addMember('eli', 'Moss');
-  assert.equal((await log(m.dee, wod, 's3', { seconds: 150 }, { division: 'scaled', comment: 'Light bar' })).success, true);
-  assert.equal((await log(m.eli, wod, 's3', { seconds: 400 }, { division: 'rx_plus' })).success, true);
+  await addMember('gus', 'Ortiz');
+  const day = await api.fn('todayWorkout', { date: today }, m.dee.token);
+  assert.deepEqual(day.workouts.find((w) => w.id === wod.id).levels.map((l) => l.name), ['Freedom', 'Liberty'], 'program offers its versions');
+  const noLevel = await log(m.dee, wod, 's3', { seconds: 150 }, { rx: false });
+  assert.equal(noLevel.code, 'bad_level', 'must pick a version when the program has them');
+  assert.equal((await log(m.dee, wod, 's3', { seconds: 150 }, { level_id: 'independence', rx: false })).code, 'bad_level', 'version not offered here');
+  const dee = await log(m.dee, wod, 's3', { seconds: 150 }, { level_id: 'liberty', rx: false, comment: 'Light bar' });
+  assert.equal(dee.success, true, dee.error);
+  assert.equal(dee.score.division_label, 'Liberty · Modified');
+  assert.equal((await log(m.eli, wod, 's3', { seconds: 400 }, { level_id: 'freedom', rx: true })).success, true);
+  assert.equal((await log(m.gus, wod, 's3', { seconds: 100 }, { level_id: 'freedom', rx: false })).success, true);
+  assert.equal((await log(m.gus, wod, 's3', { seconds: 100 }, { level_id: 'freedom', division: undefined })).code, 'bad_rx', 'Rx or Modified is required');
+
   const board = await api.fn('leaderboard', { workout_id: wod.id, section_id: 's3' }, m.ben.token);
   assert.equal(board.success, true, board.error);
-  assert.deepEqual(board.rows.map((r) => r.name), ['eli M.', 'ava S.', 'cal N.', 'ben H.', 'dee V.']);
-  assert.deepEqual(board.rows.map((r) => r.rank), [1, 2, 3, 4, 5]);
+  assert.deepEqual(board.rows.map((r) => r.name), ['eli M.', 'gus O.', 'dee V.', 'ava S.', 'cal N.', 'ben H.']);
+  assert.deepEqual(board.rows.map((r) => r.division_label), ['Freedom · Rx', 'Freedom · Modified', 'Liberty · Modified', 'Rx', 'Rx', 'Rx']);
+  assert.deepEqual(board.rows.map((r) => r.rank), [1, 2, 3, 4, 5, 6]);
+  assert.deepEqual(board.levels.map((l) => l.id), ['freedom', 'liberty']);
   assert.equal(board.rows.find((r) => r.name === 'dee V.').comment, 'Light bar');
   assert.equal(board.rows.find((r) => r.name === 'ben H.').mine, true);
   assert.equal(board.rows.find((r) => r.name === 'ava S.').mine, false);
   assert.ok(!('client_id' in board.rows[0]), 'no member ids on the board');
-  const rx = await api.fn('leaderboard', { workout_id: wod.id, section_id: 's3', division: 'rx' }, m.ben.token);
-  assert.deepEqual(rx.rows.map((r) => r.name), ['ava S.', 'cal N.', 'ben H.']);
+  const freedom = await api.fn('leaderboard', { workout_id: wod.id, section_id: 's3', level_id: 'freedom' }, m.ben.token);
+  assert.deepEqual(freedom.rows.map((r) => r.name), ['eli M.', 'gus O.']);
+  const rx = await api.fn('leaderboard', { workout_id: wod.id, section_id: 's3', rx: true }, m.ben.token);
+  assert.deepEqual(rx.rows.map((r) => r.name), ['eli M.', 'ava S.', 'cal N.', 'ben H.']);
+  const mod = await api.fn('leaderboard', { workout_id: wod.id, section_id: 's3', rx: false }, m.ben.token);
+  assert.deepEqual(mod.rows.map((r) => r.name), ['gus O.', 'dee V.']);
+  // Members can't change the versions.
+  assert.equal((await api.fn('saveWorkoutLevels', { levels: [], class_types: {} }, m.ben.token)).success, false);
+  // Turn versions off again for the rest of the file.
+  assert.equal((await api.fn('saveWorkoutLevels', { levels: cfg.levels, class_types: {} }, coach.token)).success, true);
+
   // Higher is better for rounds + reps; default section is the first metcon.
   assert.equal((await log(m.ava, wod, 's4', { rounds: 8, reps: 0 })).success, true);
   const amrap = await api.fn('leaderboard', { workout_id: wod.id, section_id: 's4' }, m.dee.token);

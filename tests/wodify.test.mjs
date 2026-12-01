@@ -24,9 +24,9 @@ const workouts = {
     workout_components: [
       { id: 1, order: 1, is_section: true, name: 'Warm-up' },
       { id: 2, order: 2, name: 'Warm Up', description: '<p>2:00 Bike<br>10 Air Squats</p>', result_type: 'No Measure' },
-      { id: 3, order: 3, name: 'Back Squat', description: '<p>5x5</p>', result_type: 'Weight', component_type: 'Weightlifting', uom_weight: 'lb' },
-      { id: 4, order: 4, name: 'WORKOUT', description: '<p>15:00 AMRAP</p><ul><li>4 Pull-Ups</li><li>8 DB Bench</li></ul>', result_type: 'AMRAP - Rounds & Reps', comment: '<p>Scale to ring rows.</p>' },
-      { id: 5, order: 5, name: 'Optional Cool Down', description: '<p>Stretch</p>', result_type: 'Checkmark', videos: [{ name: 'Pec stretch', url: 'https://youtu.be/p' }] },
+      { id: 3, order: 3, name: 'Back Squat', description: '<p>5x5</p>', result_type: 'Weight', component_type: 'Weightlifting', uom_weight: 'lb', scaling_id: 2, scaling: 'Scaled / RX' },
+      { id: 4, order: 4, name: 'WORKOUT', description: '<p>Freedom (RX)<br>15:00 AMRAP</p><ul><li>4 Pull-Ups</li><li>8 DB Bench</li></ul><p>Liberty (Beginner)<br>15:00 AMRAP<br>4 Ring Rows</p>', result_type: 'AMRAP - Rounds & Reps', scaling_id: 2, scaling: 'Scaled / RX', comment: '<p>Scale to ring rows.</p>' },
+      { id: 5, order: 5, name: 'Optional Cool Down', description: '<p>Stretch</p>', result_type: 'Checkmark', scaling_id: 0, scaling: 'None', videos: [{ name: 'Pec stretch', url: 'https://youtu.be/p' }] },
     ],
   },
   502: {
@@ -126,6 +126,11 @@ test('wodify: import copies workouts, sections, scoring and notes', async () => 
   ]);
   assert.equal(w1.sections[0].description, '2:00 Bike\n10 Air Squats');
   assert.match(w1.sections[2].description, /15:00 AMRAP\n\n?• 4 Pull-Ups\n• 8 DB Bench/);
+  assert.match(w1.sections[2].versions.freedom, /^Freedom \(RX\)\n15:00 AMRAP/);
+  assert.match(w1.sections[2].versions.liberty, /^Liberty \(Beginner\)\n15:00 AMRAP\n4 Ring Rows/);
+  assert.equal(w1.sections[2].versions.independence, undefined);
+  assert.notEqual(w1.sections[2].scoring.rx, false, 'Wodify scales it, so Rx/Modified is asked');
+  assert.equal(w1.sections[3].scoring.rx, false, 'not scaled in Wodify, so no Rx/Modified');
   assert.match(w1.sections[2].description, /Scale to ring rows\./);
   assert.match(w1.sections[3].description, /Video: Pec stretch https:\/\/youtu\.be\/p/);
   assert.match(w1.coach_notes, /STIMULUS\nSteady & smooth\.\nCoach video \(https:\/\/youtu\.be\/x\)/);

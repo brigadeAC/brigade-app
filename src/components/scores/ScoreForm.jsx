@@ -3,7 +3,7 @@ import { Loader2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
-import { DIVISIONS, formatClock, parseClock } from "@/lib/scores";
+import { RX_CHOICES, asksRx, formatClock, parseClock, pickLevel, saveLevel } from "@/lib/scores";
 
 const Pill = ({ active, onClick, children }) => (
   <button
@@ -26,7 +26,7 @@ const Field = ({ label, children }) => (
 );
 
 // Starting values for the form, from an existing score if there is one.
-function initial(scoring, score) {
+function initial(scoring, score, levels, levelHint) {
   const v = score?.value || {};
   return {
     clock: v.seconds && !v.capped ? formatClock(v.seconds) : "",
@@ -37,15 +37,17 @@ function initial(scoring, score) {
     unit: v.unit || scoring?.unit || (scoring?.type === "load" ? "lb" : scoring?.type === "distance" ? "m" : ""),
     distance: v.distance ?? "",
     calories: v.calories ?? "",
-    division: score?.division || "rx",
+    level_id: score?.level_id || pickLevel(levels, levelHint),
+    rx: score?.rx === true || score?.rx === false ? score.rx : score?.division ? score.division !== "scaled" : null,
     comment: score?.comment || "",
   };
 }
 
 // The "Log score" form. It fits the section's scoring type; the server checks the numbers.
-export default function ScoreForm({ section, score, busy, onSave, onCancel }) {
+export default function ScoreForm({ section, score, busy, onSave, onCancel, levels = [], levelHint = null }) {
   const scoring = section.scoring || {};
-  const [f, setF] = useState(() => initial(scoring, score));
+  const [f, setF] = useState(() => initial(scoring, score, levels, levelHint));
+  const wantsRx = asksRx(section);
   const [problem, setProblem] = useState("");
   const set = (k) => (e) => setF((p) => ({ ...p, [k]: e?.target ? e.target.value : e }));
 
@@ -72,8 +74,11 @@ export default function ScoreForm({ section, score, busy, onSave, onCancel }) {
     e.preventDefault();
     const value = buildValue();
     if (value.error) { setProblem(value.error); return; }
+    if (levels.length && !f.level_id) { setProblem("Pick which version you did."); return; }
+    if (wantsRx && f.rx === null) { setProblem("Pick Rx or Modified."); return; }
     setProblem("");
-    onSave({ division: f.division, value, comment: f.comment });
+    if (f.level_id) saveLevel(f.level_id);
+    onSave({ ...(levels.length ? { level_id: f.level_id } : {}), ...(wantsRx ? { rx: f.rx } : {}), value, comment: f.comment });
   };
 
   const num = (k, placeholder, step = "1") => (
@@ -112,12 +117,22 @@ export default function ScoreForm({ section, score, busy, onSave, onCancel }) {
       {scoring.type === "calories" && <Field label="Calories">{num("calories", "e.g. 40")}</Field>}
       {scoring.type === "check" && <p className="text-sm text-muted-foreground">Mark this part as done.</p>}
 
-      <div>
-        <span className="text-xs text-muted-foreground">Division</span>
-        <div className="mt-1 flex gap-2">
-          {DIVISIONS.map((d) => <Pill key={d.id} active={f.division === d.id} onClick={() => set("division")(d.id)}>{d.label}</Pill>)}
+      {levels.length > 0 && (
+        <div>
+          <span className="text-xs text-muted-foreground">Version</span>
+          <div className="mt-1 flex flex-wrap gap-2">
+            {levels.map((l) => <Pill key={l.id} active={f.level_id === l.id} onClick={() => set("level_id")(l.id)}>{l.name}</Pill>)}
+          </div>
         </div>
-      </div>
+      )}
+      {wantsRx && (
+        <div>
+          <span className="text-xs text-muted-foreground">How did you do it?</span>
+          <div className="mt-1 flex flex-wrap gap-2">
+            {RX_CHOICES.map((c) => <Pill key={String(c.id)} active={f.rx === c.id} onClick={() => set("rx")(c.id)}>{c.label} <span className="text-xs text-muted-foreground">· {c.hint}</span></Pill>)}
+          </div>
+        </div>
+      )}
       <Field label="Comment (optional)">
         <Textarea rows={2} maxLength={280} value={f.comment} onChange={set("comment")} placeholder="Weights used, how it felt…" />
       </Field>

@@ -10,7 +10,7 @@ import { Input } from "@/components/ui/input";
 import PersonSwitcher from "@/components/classes/member/PersonSwitcher";
 import { useMyFamily } from "@/components/classes/member/useClassesData";
 import ScoreForm from "@/components/scores/ScoreForm";
-import { SCORING_HINT, deleteScore, isScored, logScore, myScores, todayWorkout, weeklyStreak, workoutsOf } from "@/lib/scores";
+import { SCORING_HINT, deleteScore, isScored, logScore, myScores, pickLevel, saveLevel, savedLevel, todayWorkout, weeklyStreak, workoutsOf } from "@/lib/scores";
 
 const KIND_LABEL = { warmup: "Warm-up", strength: "Strength", metcon: "Workout", accessory: "Accessory", other: "" };
 const firstName = (full) => String(full || "").trim().split(/\s+/)[0] || "Child";
@@ -45,7 +45,7 @@ function StreakCard({ clientId, who }) {
   );
 }
 
-function SectionCard({ workout, section, score, forId, canLog, onSaved }) {
+function SectionCard({ workout, section, score, forId, canLog, onSaved, level, onLevel }) {
   const qc = useQueryClient();
   const [editing, setEditing] = useState(false);
   const [justPr, setJustPr] = useState(false);
@@ -80,7 +80,7 @@ function SectionCard({ workout, section, score, forId, canLog, onSaved }) {
           </Link>
         )}
       </div>
-      {section.description && <p className="whitespace-pre-wrap text-sm text-foreground/90">{section.description}</p>}
+      <SectionText section={section} levels={workout.levels || []} level={level} onLevel={onLevel} />
 
       {scored && (score && !editing ? (
         <div className="flex items-center justify-between gap-3 rounded-xl border border-border bg-secondary/30 px-3 py-2">
@@ -101,7 +101,7 @@ function SectionCard({ workout, section, score, forId, canLog, onSaved }) {
         </div>
       ) : editing || !score ? (
         editing ? (
-          <ScoreForm section={section} score={score} busy={save.isPending} onSave={(p) => save.mutate(p)} onCancel={() => setEditing(false)} />
+          <ScoreForm section={section} score={score} levels={workout.levels || []} levelHint={level} busy={save.isPending} onSave={(p) => { if (p.level_id) onLevel(p.level_id); save.mutate(p); }} onCancel={() => setEditing(false)} />
         ) : canLog ? (
           <Button variant="outline" className="w-full" onClick={() => setEditing(true)}>Log score</Button>
         ) : (
@@ -112,8 +112,39 @@ function SectionCard({ workout, section, score, forId, canLog, onSaved }) {
   );
 }
 
+// A part's text: one version at a time when the coach wrote versions, else the whole text.
+function SectionText({ section, levels, level, onLevel }) {
+  const [all, setAll] = useState(false);
+  const versions = section.versions || null;
+  const offered = levels.filter((l) => versions?.[l.id]);
+  if (!offered.length || all) {
+    return (
+      <>
+        {section.description && <p className="whitespace-pre-wrap text-sm text-foreground/90">{section.description}</p>}
+        {offered.length > 0 && <button type="button" className="text-xs text-primary underline" onClick={() => setAll(false)}>Show one version</button>}
+      </>
+    );
+  }
+  const current = offered.find((l) => l.id === level) || offered[0];
+  return (
+    <div className="space-y-2">
+      <div className="flex flex-wrap gap-1.5" role="tablist" aria-label="Versions">
+        {offered.map((l) => (
+          <button key={l.id} type="button" role="tab" aria-selected={l.id === current.id} onClick={() => onLevel(l.id)}
+            className={`rounded-full border px-3 py-1 text-xs font-medium ${l.id === current.id ? "border-primary bg-primary/15 text-foreground" : "border-border text-muted-foreground"}`}>
+            {l.name}{l.note ? <span className="text-muted-foreground"> · {l.note}</span> : null}
+          </button>
+        ))}
+      </div>
+      <p className="whitespace-pre-wrap text-sm text-foreground/90">{versions[current.id]}</p>
+      <button type="button" className="text-xs text-primary underline" onClick={() => setAll(true)}>Show the full text</button>
+    </div>
+  );
+}
+
 export default function TodaysWorkout() {
   const qc = useQueryClient();
+  const [level, setLevel] = useState(() => savedLevel());
   const children = useMyFamily();
   const [personId, setPersonId] = useState(null);
   const forId = personId && children.some((c) => c.id === personId) ? personId : null;
@@ -202,7 +233,8 @@ export default function TodaysWorkout() {
           <div key={w.id} className="space-y-3">
             {(workouts.length > 1 || w.title) && <h2 className="text-xl font-bold text-foreground px-1">{w.title || "Workout"}</h2>}
             {(w.sections || []).map((s) => (
-              <SectionCard key={`${w.id}:${s.id}:${forId || "me"}`} workout={w} section={s} score={scoreByKey[`${w.id}:${s.id}`]} forId={forId} canLog={date <= today} onSaved={refresh} />
+              <SectionCard key={`${w.id}:${s.id}:${forId || "me"}`} workout={w} section={s} score={scoreByKey[`${w.id}:${s.id}`]} forId={forId} canLog={date <= today} onSaved={refresh}
+                level={pickLevel(w.levels, level)} onLevel={(id) => { saveLevel(id); setLevel(id); }} />
             ))}
           </div>
         ))
