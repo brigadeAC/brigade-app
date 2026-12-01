@@ -37,10 +37,13 @@ test('upload links: signature or sign-in required', async () => {
   assert.match(signed, /\/api\/files\/uploads\/[^?]+\?exp=\d+&sig=[\w-]+$/, 'upload returns a signed link');
   const ok = await fetch(signed);
   assert.equal(ok.status, 200, 'signed link works signed-out');
+  assert.equal(ok.headers.get('cache-control'), 'private, max-age=3600', 'shared caches must not keep files');
   assert.equal((await ok.arrayBuffer()).byteLength, 64);
 
   const bare = plain(signed);
-  assert.equal((await fetch(bare)).status, 403, 'no signature, not signed in');
+  const denied = await fetch(bare);
+  assert.equal(denied.status, 403, 'no signature, not signed in');
+  assert.equal(denied.headers.get('cache-control'), 'no-store');
   assert.equal((await fetch(bare, { headers: { authorization: `Bearer ${admin.token}` } })).status, 200, 'signed-in request needs no signature');
   assert.equal((await fetch(bare, { headers: { authorization: 'Bearer not-a-token' } })).status, 403, 'bad token');
 

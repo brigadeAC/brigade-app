@@ -10558,7 +10558,7 @@ async function handleRequest(context) {
       if (key.startsWith('chat/') || key.includes('..')) return err('Not found.', 404); // Messaging: chat media only via signed links
       let allowed = await fileSigOk(env, key, Number(url.searchParams.get('exp')), url.searchParams.get('sig') || '');
       if (!allowed && bearer(request)) allowed = !!(await currentUser(request, env));
-      if (!allowed) return err('This link has expired. Open it again from the app.', 403);
+      if (!allowed) { const r = err('This link has expired. Open it again from the app.', 403); r.headers.set('cache-control', 'no-store'); return r; }
       const obj = await env.FILES.get(key);
       if (!obj) return err('Not found.', 404);
       const headers = new Headers();
@@ -10576,6 +10576,9 @@ async function handleRequest(context) {
       }
       headers.set('x-content-type-options', 'nosniff');
       headers.set('content-security-policy', "default-src 'none'; img-src 'self'; media-src 'self'; style-src 'unsafe-inline'; sandbox");
+      // Browser may keep it; Cloudflare's shared edge cache must not, or a
+      // copy could be handed to someone without a valid link.
+      headers.set('cache-control', 'private, max-age=3600');
       return new Response(obj.body, { headers });
     }
 
