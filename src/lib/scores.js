@@ -26,12 +26,16 @@ export const weeklyStreak = ({ client_id } = {}) => call("weeklyStreak", forChil
 // todayWorkout may answer { workouts: [...] } or { workout }.
 export const workoutsOf = (d) => (Array.isArray(d?.workouts) ? d.workouts : d?.workout ? [d.workout] : []);
 
-// Done as written, or changed. Every version (Freedom, Liberty…) can be either.
+// Done as written (Rx), or changed (Modified). Every version (Freedom, Liberty…) can be either.
 export const RX_CHOICES = [
   { id: true, label: "Rx", hint: "As written" },
   { id: false, label: "Modified", hint: "Changed something" },
 ];
-export const asksRx = (section) => section?.scoring?.rx !== false && section?.scoring?.type !== "check";
+const RX_DEFAULT_TYPES = ["time", "rounds_reps", "reps", "calories", "distance"];
+// Workout-style scores ask Rx; lifts and checkmarks don't unless the coach turns it on.
+export const asksRx = (section) => section?.scoring?.rx === true || (section?.scoring?.rx !== false && RX_DEFAULT_TYPES.includes(section?.scoring?.type));
+// Parts that come in versions (usually the workout/metcon, not the warm-up or strength).
+export const usesVersions = (section) => section?.use_versions === true || !!(section?.versions && Object.keys(section.versions).length);
 
 // The member's usual version, remembered on this device.
 const LEVEL_KEY = "workout_level";

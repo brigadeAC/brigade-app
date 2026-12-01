@@ -18,6 +18,7 @@ import {
   SECTION_KINDS, SCORING_TYPES, UNITS, labelOf, scoringNeedsUnit, scoringHasCap, publishState, fmtPublishDefault,
   fetchWorkoutLibrary, fetchWorkouts, saveWorkout, deleteWorkout, copyWorkouts,
 } from "@/lib/workouts";
+import { asksRx, usesVersions } from "@/lib/scores";
 
 const selectCls = "h-10 w-full rounded-md border border-input bg-background px-3 text-sm";
 const mondayOf = (k) => addDays(k, -((fromKey(k).getDay() + 6) % 7));
@@ -154,16 +155,22 @@ function SectionCard({ section, index, count, lib, onChange, onMove, onRemove })
       </div>
       {scoredType && (
         <label className="flex items-center gap-2 text-sm text-foreground">
-          <input type="checkbox" checked={section.scoring?.rx !== false} onChange={(e) => setScoring("rx", e.target.checked ? undefined : false)} />
-          Ask members Rx (as written) or Modified
+          <input type="checkbox" checked={asksRx(section)} onChange={(e) => setScoring("rx", e.target.checked)} />
+          Ask members if they did it Rx (as written)
         </label>
       )}
-      {levels.length > 0 && (
+      {levels.length > 0 && scoredType && (
         <div className="space-y-2">
-          <button type="button" className="text-xs font-medium text-primary underline" onClick={() => setShowVersions((v) => !v)}>
-            {showVersions ? "Hide version text" : `Write each version separately (${levels.map((l) => l.name).join(", ")})`}
-          </button>
-          {showVersions && levels.map((l) => (
+          <label className="flex items-center gap-2 text-sm text-foreground">
+            <input type="checkbox" checked={usesVersions(section)} onChange={(e) => { if (e.target.checked) { set("use_versions", true); setShowVersions(true); } else if (!Object.keys(versions).length || window.confirm("Remove the version text from this part?")) onChange({ ...section, use_versions: false, versions: undefined }); }} />
+            Has versions ({levels.map((l) => l.name).join(", ")}): members pick theirs when they log a score
+          </label>
+          {usesVersions(section) && (
+            <button type="button" className="text-xs font-medium text-primary underline" onClick={() => setShowVersions((v) => !v)}>
+              {showVersions ? "Hide version text" : "Write each version's text"}
+            </button>
+          )}
+          {usesVersions(section) && showVersions && levels.map((l) => (
             <div key={l.id} className="space-y-1">
               <Label className="text-xs">{l.name}{l.note ? ` · ${l.note}` : ""}</Label>
               <Textarea rows={3} value={versions[l.id] || ""} onChange={(e) => setVersion(l.id, e.target.value)} placeholder={`What ${l.name} does (leave empty to show the main text)`} />

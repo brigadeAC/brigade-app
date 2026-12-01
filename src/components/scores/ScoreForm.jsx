@@ -3,7 +3,8 @@ import { Loader2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
-import { RX_CHOICES, asksRx, formatClock, parseClock, pickLevel, saveLevel } from "@/lib/scores";
+import { asksRx, formatClock, parseClock, pickLevel, saveLevel, usesVersions } from "@/lib/scores";
+import { Switch } from "@/components/ui/switch";
 
 const Pill = ({ active, onClick, children }) => (
   <button
@@ -38,13 +39,14 @@ function initial(scoring, score, levels, levelHint) {
     distance: v.distance ?? "",
     calories: v.calories ?? "",
     level_id: score?.level_id || pickLevel(levels, levelHint),
-    rx: score?.rx === true || score?.rx === false ? score.rx : score?.division ? score.division !== "scaled" : null,
+    rx: score?.rx === true ? true : score?.rx === false ? false : score?.division ? score.division !== "scaled" : false,
     comment: score?.comment || "",
   };
 }
 
 // The "Log score" form. It fits the section's scoring type; the server checks the numbers.
-export default function ScoreForm({ section, score, busy, onSave, onCancel, levels = [], levelHint = null }) {
+export default function ScoreForm({ section, score, busy, onSave, onCancel, levels: allLevels = [], levelHint = null }) {
+  const levels = usesVersions(section) ? allLevels : [];
   const scoring = section.scoring || {};
   const [f, setF] = useState(() => initial(scoring, score, levels, levelHint));
   const wantsRx = asksRx(section);
@@ -75,7 +77,6 @@ export default function ScoreForm({ section, score, busy, onSave, onCancel, leve
     const value = buildValue();
     if (value.error) { setProblem(value.error); return; }
     if (levels.length && !f.level_id) { setProblem("Pick which version you did."); return; }
-    if (wantsRx && f.rx === null) { setProblem("Pick Rx or Modified."); return; }
     setProblem("");
     if (f.level_id) saveLevel(f.level_id);
     onSave({ ...(levels.length ? { level_id: f.level_id } : {}), ...(wantsRx ? { rx: f.rx } : {}), value, comment: f.comment });
@@ -126,12 +127,13 @@ export default function ScoreForm({ section, score, busy, onSave, onCancel, leve
         </div>
       )}
       {wantsRx && (
-        <div>
-          <span className="text-xs text-muted-foreground">How did you do it?</span>
-          <div className="mt-1 flex flex-wrap gap-2">
-            {RX_CHOICES.map((c) => <Pill key={String(c.id)} active={f.rx === c.id} onClick={() => set("rx")(c.id)}>{c.label} <span className="text-xs text-muted-foreground">· {c.hint}</span></Pill>)}
-          </div>
-        </div>
+        <label className="flex items-center justify-between gap-3 rounded-lg border border-border bg-background/60 px-3 py-2">
+          <span>
+            <span className="block text-sm font-medium text-foreground">Rx</span>
+            <span className="block text-xs text-muted-foreground">{f.rx ? "Done exactly as written" : "Off: modified (changed a weight, movement or reps)"}</span>
+          </span>
+          <Switch checked={!!f.rx} onCheckedChange={(v) => set("rx")(!!v)} aria-label="Rx: done exactly as written" />
+        </label>
       )}
       <Field label="Comment (optional)">
         <Textarea rows={2} maxLength={280} value={f.comment} onChange={set("comment")} placeholder="Weights used, how it felt…" />

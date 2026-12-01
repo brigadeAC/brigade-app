@@ -946,9 +946,17 @@ function normalizeScoring(s) {
   if (SCORING_UNITS.has(src.unit)) out.unit = src.unit;
   const rpr = Number(src.reps_per_round);
   if (type === 'rounds_reps' && Number.isFinite(rpr) && rpr > 0) out.reps_per_round = Math.round(rpr);
-  if (src.rx === false || type === 'check' || type === 'none') out.rx = false; // ask Rx / Modified? (default yes on scored parts)
+  // Rx (as written) is asked on workout-style scores; lifts and checkmarks don't ask unless the coach turns it on.
+  if (src.rx === true && SCORING_RX_ALLOWED.has(type)) out.rx = true;
+  else if (src.rx === false || !RX_DEFAULT_TYPES.has(type)) out.rx = false;
   return out;
 }
+const RX_DEFAULT_TYPES = new Set(['time', 'rounds_reps', 'reps', 'calories', 'distance']);
+const SCORING_RX_ALLOWED = new Set(['time', 'rounds_reps', 'reps', 'calories', 'distance', 'load']);
+// Does this part ask Rx? Older parts saved before the rule follow the default for their type.
+const sectionAsksRx = (s) => s?.scoring?.rx === true || (s?.scoring?.rx !== false && RX_DEFAULT_TYPES.has(s?.scoring?.type));
+// Does this part come in versions (Freedom / Independence / Liberty)? Warm-ups and strength usually don't.
+const sectionUsesVersions = (s) => s?.use_versions === true || !!(s?.versions && Object.keys(s.versions).length);
 // Per-version text for a part: { level_id: "what this version does" }.
 function normalizeVersions(v) {
   if (!v || typeof v !== 'object' || Array.isArray(v)) return undefined;
@@ -974,6 +982,7 @@ function normalizeSections(list) {
       movement_ids: (Array.isArray(s?.movement_ids) ? s.movement_ids : []).filter((x) => typeof x === 'string' && x).slice(0, 30),
       benchmark_id: typeof s?.benchmark_id === 'string' && s.benchmark_id ? s.benchmark_id : null,
       ...(normalizeVersions(s?.versions) ? { versions: normalizeVersions(s.versions) } : {}),
+      ...(s?.use_versions === true ? { use_versions: true } : {}),
     };
   });
 }
@@ -3275,8 +3284,9 @@ async function checkPr(env, { client_id, movement_id, load, reps, scoring, sort_
     const bs = b?.scoring || sc;
     lower = bs?.lower_is_better ?? bs?.type === 'time';
   }
-  // Workout PRs only compare the same version done the same way (Rx or Modified).
-  const sameWay = (x) => (level_id === undefined || (x.level_id || null) === (level_id || null)) && (rx === undefined || rx === null || x.rx === rx);
+  // Workout PRs: only results done Rx count (as in Wodify), compared within the same version.
+  if (rx === false) return none;
+  const sameWay = (x) => (level_id === undefined || (x.level_id || null) === (level_id || null)) && (rx === undefined || rx === null || x.rx === true);
   const prev = (await liftBenchmarkRows(env, [client_id])).filter((x) => x.benchmark_id === bench && x.id !== exclude_id && sameWay(x));
   if (!prev.length) return none;
   const best = lower ? Math.min(...prev.map((x) => x.sort_value)) : Math.max(...prev.map((x) => x.sort_value));
@@ -5618,12 +5628,12 @@ function wodifyToWorkout(w, levels = []) {
     const description = parts.filter(Boolean).join('\n\n');
     const versions = wodifySplitVersions(description, levels);
     sections.push({
-      ...(versions ? { versions } : {}),
+      ...(versions ? { versions, use_versions: true } : {}),
       id: `w${c.id}`,
       kind: wodifyKind(title, header, scoring, c.component_type),
       title,
       description,
-      scoring: { ...scoring, ...(!c.scaling_id || /none/i.test(c.scaling || '') ? { rx: false } : {}) },
+      scoring: { ...scoring, rx: !c.scaling_id || /none/i.test(c.scaling || '') ? false : RX_DEFAULT_TYPES.has(scoring.type) ? undefined : false },
       movement_ids: [],
       benchmark_id: null,
     });
@@ -7463,13 +7473,13 @@ async function logScore(env, user, payload) {
   if (t.denied) return t.denied;
   const { who } = t;
   const lc = await workoutLevelConfig(env);
-  const offered = levelsForWorkout(lc, workout);
+  const offered = sectionUsesVersions(section) ? levelsForWorkout(lc, workout) : [];
   let levelId = null;
   if (offered.length) {
     levelId = offered.some((l) => l.id === payload?.level_id) ? payload.level_id : null;
     if (!levelId) return { success: false, error: `Pick which version you did: ${offered.map((l) => l.name).join(', ')}.`, code: 'bad_level' };
   }
-  const asksRx = section.scoring?.rx !== false;
+  const asksRx = sectionAsksRx(section);
   let rx = null;
   if (asksRx) {
     if (payload?.rx === true || payload?.rx === false) rx = payload.rx;
