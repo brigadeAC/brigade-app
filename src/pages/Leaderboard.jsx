@@ -196,7 +196,7 @@ export default function Leaderboard() {
         <div className="flex gap-2 overflow-x-auto no-scrollbar pb-1">
           <Pill active={!levelId && rx === null} onClick={() => { setLevelId(null); setRx(null); }}>All</Pill>
           {(data?.levels || []).map((l) => <Pill key={l.id} active={levelId === l.id} onClick={() => setLevelId(levelId === l.id ? null : l.id)}>{l.name}</Pill>)}
-          {RX_CHOICES.map((c) => <Pill key={String(c.id)} active={rx === c.id} onClick={() => setRx(rx === c.id ? null : c.id)}>{c.label}</Pill>)}
+          {RX_CHOICES.map((c) => <Pill key={String(c.id)} active={rx === c.id} onClick={() => setRx(rx === c.id ? null : c.id)}>{(c.id ? data?.labels?.rx : data?.labels?.modified) || c.label}</Pill>)}
         </div>
       </div>
 

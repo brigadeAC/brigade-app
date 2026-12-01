@@ -1003,7 +1003,9 @@ async function workoutLevelConfig(env) {
   const row = await getState(env, 'workout_levels');
   let cfg = null;
   try { cfg = row?.value ? JSON.parse(row.value) : null; } catch { cfg = null; }
+  const prefs = await appPrefs(env);
   return {
+    rx_label: prefs.rx_label, modified_label: prefs.modified_label, workout_label: prefs.workout_label,
     levels: Array.isArray(cfg?.levels) ? cfg.levels : DEFAULT_WORKOUT_LEVELS,
     class_types: cfg?.class_types && typeof cfg.class_types === 'object' ? cfg.class_types : {},
     saved: !!cfg,
@@ -1019,7 +1021,7 @@ const LEGACY_DIVISION = { rx_plus: { rx: true, label: 'Rx+' }, rx: { rx: true, l
 // "Freedom · Rx", "Liberty · Modified", "Rx".
 function scoreLevelLabel(score, cfg) {
   const lvl = score?.level_id ? cfg.levels.find((l) => l.id === score.level_id) : null;
-  const rx = score?.rx === true ? 'Rx' : score?.rx === false ? 'Modified' : null;
+  const rx = score?.rx === true ? (cfg.rx_label || 'Rx') : score?.rx === false ? (cfg.modified_label || 'Modified') : null;
   if (lvl || rx) return [lvl?.name, rx].filter(Boolean).join(' · ');
   return LEGACY_DIVISION[score?.division]?.label || '';
 }
@@ -1297,7 +1299,7 @@ async function workoutFunction(name, payload, user, env) {
       }
       const lc = await workoutLevelConfig(env);
       picked = picked.map((w) => ({ ...workoutFor(user, w), levels: levelsForWorkout(lc, w) }));
-      return { success: true, date, workouts: picked, ...(await workoutRefs(env, picked)) };
+      return { success: true, date, workouts: picked, labels: { rx: lc.rx_label, modified: lc.modified_label, workout: lc.workout_label }, ...(await workoutRefs(env, picked)) };
     }
     default:
       return { success: false, error: 'Unknown function.' };
@@ -4905,6 +4907,7 @@ async function chatDmProblem(env, me, targetId) {
   if (myGuardians && !myGuardians.includes(targetId)) return 'Kids\' accounts can message coaches and their parents.';
   if (theirGuardians && !theirGuardians.includes(me.id)) return 'Kids\' accounts can only get messages from coaches and their parents.';
   if (myGuardians || theirGuardians) return null;
+  if (!(await appPrefs(env)).member_dms) return 'Private messages between members are turned off at this gym. You can message a coach.';
   if (await chatBlocked(env, me.id, targetId)) return 'You can\'t message this person.';
   if (!t.member_dms) return `${t.name} isn't taking messages from other members.`;
   return null;
@@ -5174,6 +5177,7 @@ async function runChatFunction(name, payload, ctx) {
     }
 
     case 'chatCreateGroup': {
+      if (!chatIsStaff(user) && !(await appPrefs(env)).member_groups) return { success: false, error: 'Only coaches can start group chats at this gym.' };
       const nameStr = String(payload?.name || '').trim().slice(0, 80);
       if (!nameStr) return { success: false, error: 'Give the group a name.' };
       const ids = [...new Set((Array.isArray(payload?.member_ids) ? payload.member_ids : []).filter((x) => x && x !== user.id))];
@@ -5889,11 +5893,59 @@ async function runWodifyFunction(name, p, { env, user }) {
 }
 // ===== end Wodify programming import =====
 
+// ===== Gym profile and app preferences =====
+// Business details (name, address, phone...) and gym-wide switches an admin
+// can change on Settings > Gym. Stored in app_state; defaults below.
+const GYM_PROFILE_FIELDS = ['name', 'short_name', 'street', 'city', 'state', 'zip', 'phone', 'email', 'website', 'instagram', 'facebook'];
+const GYM_PROFILE_DEFAULTS = { name: 'Brigade Athletic Club', short_name: 'Brigade' };
+const APP_PREF_DEFAULTS = {
+  rx_label: 'Rx', modified_label: 'Modified', workout_label: 'Workout',
+  leaderboard_members: true, member_dms: true, member_groups: true,
+};
+async function readStateJson(env, key) {
+  const row = await getState(env, key);
+  try { return row?.value ? JSON.parse(row.value) : {}; } catch { return {}; }
+}
+async function gymProfile(env) { return { ...GYM_PROFILE_DEFAULTS, ...(await readStateJson(env, 'gym_profile')) }; }
+async function appPrefs(env) { return { ...APP_PREF_DEFAULTS, ...(await readStateJson(env, 'app_prefs')) }; }
+const canGymSettings = (user) => user?.role === 'admin' || can(user, 'settings.manage');
+async function saveGymProfile(env, user, p) {
+  if (!canGymSettings(user)) return NO_PERMISSION;
+  const out = {};
+  for (const k of GYM_PROFILE_FIELDS) out[k] = String(p?.[k] ?? '').trim().slice(0, k === 'website' || k === 'instagram' || k === 'facebook' ? 300 : 120);
+  if (!out.name) return { success: false, error: 'The gym needs a name.' };
+  if (out.email && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(out.email)) return { success: false, error: 'That email address doesn\'t look right.' };
+  await setState(env, 'gym_profile', JSON.stringify(out));
+  await audit(env, { actor: user.email, action: 'gym_profile_saved', target: 'GymSettings', detail: out.name });
+  return { success: true, profile: await gymProfile(env) };
+}
+async function saveAppPrefs(env, user, p) {
+  if (!canGymSettings(user)) return NO_PERMISSION;
+  const cur = await appPrefs(env);
+  const next = { ...cur };
+  for (const k of ['rx_label', 'modified_label', 'workout_label']) if (k in (p || {})) next[k] = String(p[k] || '').trim().slice(0, 24) || APP_PREF_DEFAULTS[k];
+  for (const k of ['leaderboard_members', 'member_dms', 'member_groups']) if (k in (p || {})) next[k] = p[k] === true;
+  await setState(env, 'app_prefs', JSON.stringify(next));
+  const changed = Object.keys(next).filter((k) => next[k] !== cur[k]);
+  await audit(env, { actor: user.email, action: 'app_prefs_saved', target: 'GymSettings', detail: changed.map((k) => `${k}=${next[k]}`).join(', ').slice(0, 300) });
+  return { success: true, prefs: next };
+}
+// ===== end Gym profile and app preferences =====
+
 async function runFunction(name, payload, ctx) {
   const { env, user, url } = ctx;
   switch (name) {
     case 'getAppLogo':
       return { logo_url: null };
+    // Name and contact details are public (sign-in page, emails); prefs need a sign-in.
+    case 'gymProfile':
+      return { success: true, profile: await gymProfile(env), ...(user ? { prefs: await appPrefs(env) } : {}) };
+    case 'saveGymProfile':
+      if (!user) return { success: false, error: 'Please sign in.' };
+      return saveGymProfile(env, user, payload);
+    case 'saveAppPrefs':
+      if (!user) return { success: false, error: 'Please sign in.' };
+      return saveAppPrefs(env, user, payload);
 
     case 'getUserById': {
       // Public profile only: callers (client portal) need the trainer's name,
@@ -7642,6 +7694,7 @@ async function leaderboard(env, user, payload) {
   const workout = await getEntityById(env, 'Workout', payload?.workout_id);
   const staffView = isStaff(user);
   if (!workout || (!staffView && !scoreWorkoutVisible(workout))) return { success: false, error: 'This workout is not posted yet.', code: 'not_published' };
+  if (!staffView && !(await appPrefs(env)).leaderboard_members) return { success: false, error: 'Leaderboards are only shown in the gym.', code: 'leaderboard_off' };
   const sections = scoredSectionsOf(workout);
   const section = scoreSection(workout, payload?.section_id) || (() => {
     const id = (sections.find((s) => s.kind === 'metcon') || sections[0])?.id;
@@ -7684,6 +7737,7 @@ async function leaderboard(env, user, payload) {
     success: true, ...head,
     section: { id: section.id, kind: section.kind, title: section.title || '', description: section.description || '', scoring: section.scoring, versions: section.versions || null },
     levels: levelsForWorkout(lc, workout),
+    labels: { rx: lc.rx_label, modified: lc.modified_label },
     rows,
   };
 }
@@ -7769,6 +7823,7 @@ async function runMemberScoreFunction(name, payload, { env, user }) {
 STAFF_WRITE_TYPES.add('Agreement'); // written only by signAgreement
 TYPE_PERMISSION.Agreement = 'members.manage';
 PUBLIC_FUNCTIONS.add('agreementText'); // read-only, no member data
+PUBLIC_FUNCTIONS.add('gymProfile'); // the gym's own name and contact details; prefs only when signed in
 MONEY_FIELDS.push('buyout_cents', 'refunded_cents', 'refunds', 'tax_cents', 'discount_cents', 'billing_status', 'comped_until');
 
 const SAMPLE_AGREEMENT_TEXT = `SAMPLE MEMBERSHIP AGREEMENT. Replace this text with your own before taking real members.

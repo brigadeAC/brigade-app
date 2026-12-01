@@ -20,6 +20,7 @@ import {
   CreditCard } from
 "lucide-react";
 import { Button } from "@/components/ui/button";
+import GymSettingsTab from "@/components/settings/GymSettingsTab";
 import InstallGuide from "@/components/InstallGuide";
 import NotificationSettings from "@/components/NotificationSettings";
 import MemberBillingCard from "@/components/billing/MemberBillingCard"; // Phase 4 CORE
@@ -265,6 +266,7 @@ export default function Settings() {
     }
   };
 
+  const canGym = !isClient && (user?.role === "admin" || (user?.permissions || []).includes("settings.manage"));
   const canGymBilling = !isClient && (user?.role === "admin" || ["billing.view", "settings.manage"].some((p) => (user?.permissions || []).includes(p))); // Phase 4 CORE
   if (!user) {
     return (
@@ -282,7 +284,7 @@ export default function Settings() {
         <p className="text-foreground mt-1">Manage your account and preferences</p>
       </div>
 
-      <Tabs defaultValue={new URLSearchParams(window.location.search).get("tab") === "account" ? "account" : "profile"} className="space-y-6">
+      <Tabs defaultValue={["account", "gym"].includes(new URLSearchParams(window.location.search).get("tab")) ? new URLSearchParams(window.location.search).get("tab") : "profile"} className="space-y-6">
         <div className="flex justify-center w-full pb-2">
           <TabsList className="bg-secondary border border-border p-1 flex flex-wrap h-auto justify-center w-full sm:w-auto max-w-full gap-1">
             <TabsTrigger value="profile" className="flex-1 sm:flex-none text-xs sm:text-sm gap-1.5 sm:gap-2 whitespace-nowrap">
@@ -304,6 +306,7 @@ export default function Settings() {
                 <Shield className="w-3.5 h-3.5 sm:w-4 sm:h-4" /> Compliance
               </TabsTrigger>
             )}
+            {canGym && <TabsTrigger value="gym" className="flex-1 sm:flex-none text-xs sm:text-sm gap-1.5 sm:gap-2 whitespace-nowrap"><Building className="w-3.5 h-3.5 sm:w-4 sm:h-4" /> Gym</TabsTrigger>}
             {canGymBilling && <TabsTrigger value="billing" className="flex-1 sm:flex-none text-xs sm:text-sm gap-1.5 sm:gap-2 whitespace-nowrap"><CreditCard className="w-3.5 h-3.5 sm:w-4 sm:h-4" /> Billing</TabsTrigger>}
             <TabsTrigger value="account" className="flex-1 sm:flex-none text-xs sm:text-sm gap-1.5 sm:gap-2 whitespace-nowrap">
               <Trash2 className="w-3.5 h-3.5 sm:w-4 sm:h-4" /> Account
@@ -689,6 +692,7 @@ export default function Settings() {
 
         {canGymBilling && <TabsContent value="billing" className="space-y-6"><GymBillingAdmin /><MembershipAgreementSettings /></TabsContent>}
 
+        {canGym && <TabsContent value="gym" className="space-y-6"><GymSettingsTab /></TabsContent>}
         <TabsContent value="account" className="space-y-6">
           <Passkeys />
 

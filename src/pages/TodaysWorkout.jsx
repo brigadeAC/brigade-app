@@ -45,7 +45,7 @@ function StreakCard({ clientId, who }) {
   );
 }
 
-function SectionCard({ workout, section, score, forId, canLog, onSaved, level, onLevel }) {
+function SectionCard({ workout, section, score, forId, canLog, onSaved, level, onLevel, labels = {} }) {
   const qc = useQueryClient();
   const [editing, setEditing] = useState(false);
   const [justPr, setJustPr] = useState(false);
@@ -70,7 +70,7 @@ function SectionCard({ workout, section, score, forId, canLog, onSaved, level, o
     <div className="glass-card p-4 space-y-3">
       <div className="flex items-start justify-between gap-3">
         <div className="min-w-0">
-          {KIND_LABEL[section.kind] && <p className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">{KIND_LABEL[section.kind]}</p>}
+          {(section.kind === "metcon" ? labels.workout || KIND_LABEL.metcon : KIND_LABEL[section.kind]) && <p className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">{section.kind === "metcon" ? labels.workout || KIND_LABEL.metcon : KIND_LABEL[section.kind]}</p>}
           <h3 className="text-lg font-semibold text-foreground">{section.title || "Untitled"}</h3>
           {scored && <p className="text-xs text-muted-foreground">{SCORING_HINT[section.scoring.type]}</p>}
         </div>
@@ -101,7 +101,7 @@ function SectionCard({ workout, section, score, forId, canLog, onSaved, level, o
         </div>
       ) : editing || !score ? (
         editing ? (
-          <ScoreForm section={section} score={score} levels={workout.levels || []} levelHint={level} busy={save.isPending} onSave={(p) => { if (p.level_id) onLevel(p.level_id); save.mutate(p); }} onCancel={() => setEditing(false)} />
+          <ScoreForm section={section} score={score} levels={workout.levels || []} levelHint={level} labels={labels} busy={save.isPending} onSave={(p) => { if (p.level_id) onLevel(p.level_id); save.mutate(p); }} onCancel={() => setEditing(false)} />
         ) : canLog ? (
           <Button variant="outline" className="w-full" onClick={() => setEditing(true)}>Log score</Button>
         ) : (
@@ -234,7 +234,7 @@ export default function TodaysWorkout() {
             {(workouts.length > 1 || w.title) && <h2 className="text-xl font-bold text-foreground px-1">{w.title || "Workout"}</h2>}
             {(w.sections || []).map((s) => (
               <SectionCard key={`${w.id}:${s.id}:${forId || "me"}`} workout={w} section={s} score={scoreByKey[`${w.id}:${s.id}`]} forId={forId} canLog={date <= today} onSaved={refresh}
-                level={pickLevel(w.levels, level)} onLevel={(id) => { saveLevel(id); setLevel(id); }} />
+                level={pickLevel(w.levels, level)} onLevel={(id) => { saveLevel(id); setLevel(id); }} labels={day.data?.labels || {}} />
             ))}
           </div>
         ))

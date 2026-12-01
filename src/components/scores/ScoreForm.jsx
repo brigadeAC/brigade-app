@@ -45,7 +45,7 @@ function initial(scoring, score, levels, levelHint) {
 }
 
 // The "Log score" form. It fits the section's scoring type; the server checks the numbers.
-export default function ScoreForm({ section, score, busy, onSave, onCancel, levels: allLevels = [], levelHint = null }) {
+export default function ScoreForm({ section, score, busy, onSave, onCancel, levels: allLevels = [], levelHint = null, labels = {} }) {
   const levels = usesVersions(section) ? allLevels : [];
   const scoring = section.scoring || {};
   const [f, setF] = useState(() => initial(scoring, score, levels, levelHint));
@@ -129,8 +129,8 @@ export default function ScoreForm({ section, score, busy, onSave, onCancel, leve
       {wantsRx && (
         <label className="flex items-center justify-between gap-3 rounded-lg border border-border bg-background/60 px-3 py-2">
           <span>
-            <span className="block text-sm font-medium text-foreground">Rx</span>
-            <span className="block text-xs text-muted-foreground">{f.rx ? "Done exactly as written" : "Off: modified (changed a weight, movement or reps)"}</span>
+            <span className="block text-sm font-medium text-foreground">{labels.rx || "Rx"}</span>
+            <span className="block text-xs text-muted-foreground">{f.rx ? "Done exactly as written" : `Off: ${(labels.modified || "Modified").toLowerCase()} (changed a weight, movement or reps)`}</span>
           </span>
           <Switch checked={!!f.rx} onCheckedChange={(v) => set("rx")(!!v)} aria-label="Rx: done exactly as written" />
         </label>
