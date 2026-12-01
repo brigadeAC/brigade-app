@@ -33,8 +33,12 @@ function initial(scoring, score, levels, levelHint) {
     clock: v.seconds && !v.capped ? formatClock(v.seconds) : "",
     capped: !!v.capped,
     rounds: v.rounds ?? "",
-    reps: v.reps ?? "",
+    reps: v.reps ?? (scoring?.type === "load" && scoring?.reps ? String(scoring.reps) : ""),
+    sets: v.sets ?? (scoring?.sets ? String(scoring.sets) : ""),
     load: v.load ?? "",
+    setRows: Array.isArray(v.sets_detail) && v.sets_detail.length
+      ? v.sets_detail.map((x) => ({ reps: String(x.reps), load: String(x.load) }))
+      : Array.from({ length: Math.min(scoring?.sets || 3, 30) }, () => ({ reps: scoring?.reps ? String(scoring.reps) : "", load: "" })),
     unit: v.unit || scoring?.unit || (scoring?.type === "load" ? "lb" : scoring?.type === "distance" ? "m" : ""),
     distance: v.distance ?? "",
     calories: v.calories ?? "",
@@ -63,7 +67,13 @@ export default function ScoreForm({ section, score, busy, onSave, onCancel, leve
           return { seconds };
         }
       case "rounds_reps": return { rounds: f.rounds === "" ? 0 : Number(f.rounds), reps: f.reps === "" ? 0 : Number(f.reps) };
-      case "load": return { load: f.load === "" ? null : Number(f.load), unit: f.unit };
+      case "load":
+        if (scoring.per_set) {
+          const rows = f.setRows.filter((r) => r.load !== "");
+          if (!rows.length) return { error: "Enter the weight for at least one set." };
+          return { unit: f.unit, sets_detail: rows.map((r) => ({ reps: r.reps === "" ? null : Number(r.reps), load: Number(r.load) })) };
+        }
+        return { load: f.load === "" ? null : Number(f.load), unit: f.unit, ...(f.reps !== "" ? { reps: Number(f.reps) } : {}), ...(f.sets !== "" ? { sets: Number(f.sets) } : {}) };
       case "reps": return { reps: f.reps === "" ? null : Number(f.reps) };
       case "distance": return { distance: f.distance === "" ? null : Number(f.distance), unit: f.unit };
       case "calories": return { calories: f.calories === "" ? null : Number(f.calories) };
@@ -105,7 +115,35 @@ export default function ScoreForm({ section, score, busy, onSave, onCancel, leve
           <Field label={scoring.reps_per_round ? `Extra reps (of ${scoring.reps_per_round})` : "Extra reps"}>{num("reps", "0")}</Field>
         </div>
       )}
-      {scoring.type === "load" && (
+      {scoring.type === "load" && (scoring.sets || scoring.reps) && (
+        <p className="text-xs text-muted-foreground">
+          Prescribed: {scoring.sets ? `${scoring.sets} set${scoring.sets === 1 ? "" : "s"}` : ""}{scoring.sets && scoring.reps ? " × " : ""}{scoring.reps ? `${scoring.reps} rep${scoring.reps === 1 ? "" : "s"}` : ""}
+        </p>
+      )}
+      {scoring.type === "load" && scoring.per_set && (
+        <div className="space-y-2">
+          {f.setRows.map((r, i) => (
+            <div key={i} className="flex items-end gap-2">
+              <span className="w-12 pb-2 text-xs text-muted-foreground">Set {i + 1}</span>
+              <Field label="Reps"><Input type="number" inputMode="numeric" min="1" step="1" value={r.reps} onChange={(e) => setF((p) => ({ ...p, setRows: p.setRows.map((x, j) => (j === i ? { ...x, reps: e.target.value } : x)) }))} /></Field>
+              <Field label={`Weight (${f.unit})`}><Input type="number" inputMode="decimal" min="0" step="0.5" value={r.load} onChange={(e) => setF((p) => ({ ...p, setRows: p.setRows.map((x, j) => (j === i ? { ...x, load: e.target.value } : x)) }))} /></Field>
+              <Button type="button" variant="ghost" size="sm" disabled={f.setRows.length <= 1} onClick={() => setF((p) => ({ ...p, setRows: p.setRows.filter((_, j) => j !== i) }))} aria-label={`Remove set ${i + 1}`}>✕</Button>
+            </div>
+          ))}
+          <div className="flex items-center gap-3">
+            <Button type="button" variant="outline" size="sm" disabled={f.setRows.length >= 30}
+              onClick={() => setF((p) => ({ ...p, setRows: [...p.setRows, { reps: p.setRows[p.setRows.length - 1]?.reps || "", load: p.setRows[p.setRows.length - 1]?.load || "" }] }))}>Add a set</Button>
+            <div className="flex gap-1.5">{["lb", "kg"].map((u) => <Pill key={u} active={f.unit === u} onClick={() => set("unit")(u)}>{u}</Pill>)}</div>
+          </div>
+        </div>
+      )}
+      {scoring.type === "load" && !scoring.per_set && (
+        <div className="flex gap-3">
+          <Field label="Sets">{num("sets", scoring.sets ? String(scoring.sets) : "1")}</Field>
+          <Field label="Reps per set">{num("reps", scoring.reps ? String(scoring.reps) : "e.g. 5")}</Field>
+        </div>
+      )}
+      {scoring.type === "load" && !scoring.per_set && (
         <div className="flex items-end gap-3">
           <Field label="Weight">{num("load", "e.g. 185", "0.5")}</Field>
           <div className="flex gap-1.5 pb-0.5">

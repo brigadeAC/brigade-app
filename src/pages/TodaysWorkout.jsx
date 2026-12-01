@@ -55,7 +55,8 @@ function SectionCard({ workout, section, score, forId, canLog, onSaved, level, o
     onSuccess: (r) => {
       setEditing(false);
       setJustPr(!!r?.pr);
-      toast.success(r?.pr ? "New PR! Score saved." : r?.updated ? "Score updated." : "Score saved.");
+      const prWhy = { weight: "Heaviest ever!", reps: "Most weight at these reps!", volume: "More sets at this weight!" }[r?.pr_kind] || "";
+      toast.success(r?.pr ? `New PR! ${prWhy}`.trim() : r?.updated ? "Score updated." : "Score saved.");
       onSaved();
     },
     onError: (e) => toast.error(e.message),

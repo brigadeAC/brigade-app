@@ -86,14 +86,32 @@ test('checkPr on logged lifts: first is a baseline, same rep count, kg vs lb, ex
   assert.equal(lighter.pr, false, '101 kg (222.7 lb) is under 225 lb');
   assert.equal(lighter.previous, 102.1, 'previous best shown in kg');
 
+  // Wodify's rules: the heaviest weight ever is a PR at any rep count.
   const triple = await save(a, { movement_id: mv.squat.id, load: 240, unit: 'lb', reps: 3, date: day(14) });
-  assert.equal(triple.pr, false, 'a first triple is not compared with singles');
+  assert.equal(triple.pr, true, '240 lb is the heaviest ever');
+  assert.equal(triple.pr_kind, 'weight');
 
-  // Editing the 225 down to 224 still beats every OTHER single (220.5, 222.7).
+  // More sets at the same weight and reps is a volume PR.
+  const vol = await save(a, { movement_id: mv.squat.id, load: 240, unit: 'lb', reps: 3, sets: 2, date: day(13) });
+  assert.equal(vol.pr, true);
+  assert.equal(vol.pr_kind, 'volume');
+  assert.equal(vol.entry.sets, 2);
+
+  // Most weight at these reps, unless more weight was moved at more reps.
+  const dbl = await save(a, { movement_id: mv.squat.id, load: 230, unit: 'lb', reps: 2, date: day(12) });
+  assert.equal(dbl.pr, false, '240 x 3 already beats 230 x 2');
+  const heavyDbl = await save(a, { movement_id: mv.squat.id, load: 250, unit: 'lb', reps: 2, date: day(11) });
+  assert.equal(heavyDbl.pr, true);
+  assert.equal(heavyDbl.pr_kind, 'weight');
+  const five = await save(a, { movement_id: mv.squat.id, load: 200, unit: 'lb', reps: 5, date: day(10) });
+  assert.equal(five.pr, true, 'nothing heavier at 5+ reps yet');
+  assert.equal(five.pr_kind, 'reps');
+
+  // Editing the 225 single down to 224: heavier lifts at more reps exist now, so no PR.
   const edited = await save(a, { id: heavier.entry.id, load: 224 });
   assert.equal(edited.success, true, edited.error);
-  assert.equal(edited.pr, true, 'the entry being saved is ignored');
-  assert.equal(edited.previous, 222.7);
+  assert.equal(edited.pr, false, 'heavier at more reps (240 x 3) wins');
+  assert.equal(edited.previous, 222.7, 'best OTHER single; the entry being saved is ignored');
   assert.equal(edited.entry.load, 224);
   assert.equal(edited.entry.date, day(20), 'unchanged fields are kept');
 

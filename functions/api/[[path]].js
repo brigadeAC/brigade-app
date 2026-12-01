@@ -946,6 +946,13 @@ function normalizeScoring(s) {
   if (SCORING_UNITS.has(src.unit)) out.unit = src.unit;
   const rpr = Number(src.reps_per_round);
   if (type === 'rounds_reps' && Number.isFinite(rpr) && rpr > 0) out.reps_per_round = Math.round(rpr);
+  if (type === 'load') {
+    // Prescription for a lift: sets x reps (e.g. 5 x 3), or a weight for every set (5-5-3-3-1).
+    const sets = Math.round(Number(src.sets)); const reps = Math.round(Number(src.reps));
+    if (sets >= 1 && sets <= 30) out.sets = sets;
+    if (reps >= 1 && reps <= 100) out.reps = reps;
+    if (src.per_set === true) out.per_set = true;
+  }
   // Rx (as written) is asked on workout-style scores; lifts and checkmarks don't ask unless the coach turns it on.
   if (src.rx === true && SCORING_RX_ALLOWED.has(type)) out.rx = true;
   else if (src.rx === false || !RX_DEFAULT_TYPES.has(type)) out.rx = false;
@@ -3189,6 +3196,8 @@ const liftEpley = (load, reps) => (reps <= 1 ? load : load * (1 + reps / 30));
 function liftRepsOf(value, section) {
   const r = Number(value?.reps);
   if (Number.isInteger(r) && r > 0) return r;
+  const pr = Number(section?.scoring?.reps);
+  if (Number.isInteger(pr) && pr > 0) return pr;
   const text = `${section?.title || ''} ${section?.description || ''}`;
   const rm = /\b(\d{1,2})\s*-?\s*RM\b/i.exec(text);
   if (rm && Number(rm[1]) > 0) return Number(rm[1]);
@@ -3222,9 +3231,10 @@ async function liftRows(env, clientIds, movementId = null) {
   const rows = entries.filter((e) => Number(e.load) > 0).map((e) => {
     const unit = e.unit === 'kg' ? 'kg' : 'lb';
     const reps = Math.max(1, Math.round(Number(e.reps) || 1));
+    const sets = Math.max(1, Math.round(Number(e.sets) || 1));
     return {
-      id: e.id, source: 'lift', client_id: e.client_id, movement_id: e.movement_id, date: e.date, created_date: e.created_date,
-      load: Number(e.load), unit, reps, load_lb: liftToLb(e.load, unit), note: e.note || '', is_pr: !!e.is_pr,
+      id: e.id, record_id: e.id, source: 'lift', client_id: e.client_id, movement_id: e.movement_id, date: e.date, created_date: e.created_date,
+      load: Number(e.load), unit, reps, sets, load_lb: liftToLb(e.load, unit), note: e.note || '', is_pr: !!e.is_pr,
     };
   });
   for (const { score, workout, section } of await liftScoreRows(env, clientIds)) {
@@ -3232,12 +3242,21 @@ async function liftRows(env, clientIds, movementId = null) {
     const load = Number(score.value?.load);
     if (!lift || !(load > 0) || (movementId && lift !== movementId)) continue;
     const unit = (score.value?.unit || section.scoring?.unit) === 'kg' ? 'kg' : 'lb';
-    const reps = liftRepsOf(score.value, section);
-    rows.push({
-      id: score.id, source: 'class', client_id: score.client_id, movement_id: lift, date: score.date || workout.date, created_date: score.created_date,
-      load, unit, reps, load_lb: liftToLb(load, unit), note: score.comment || '', is_pr: !!score.is_pr,
+    const base = {
+      record_id: score.id, source: 'class', client_id: score.client_id, movement_id: lift, date: score.date || workout.date, created_date: score.created_date,
+      unit, note: score.comment || '', is_pr: !!score.is_pr,
       workout_id: workout.id, section_id: section.id, workout_title: section.title || workout.title || 'Class',
-    });
+    };
+    if (Array.isArray(score.value?.sets_detail) && score.value.sets_detail.length) {
+      // Each set counts on its own: 1 set of its reps at its weight.
+      score.value.sets_detail.forEach((x, i) => {
+        if (Number(x.load) > 0) rows.push({ ...base, id: i ? `${score.id}#${i}` : score.id, load: Number(x.load), reps: Math.max(1, Math.round(Number(x.reps) || 1)), sets: 1, load_lb: liftToLb(x.load, unit), is_pr: i ? false : base.is_pr });
+      });
+      continue;
+    }
+    const reps = liftRepsOf(score.value, section);
+    const sets = Math.max(1, Math.round(Number(score.value?.sets) || Number(section.scoring?.sets) || 1));
+    rows.push({ ...base, id: score.id, load, reps, sets, load_lb: liftToLb(load, unit) });
   }
   return rows.sort((a, b) => String(b.date).localeCompare(String(a.date)) || String(b.created_date).localeCompare(String(a.created_date)));
 }
@@ -3260,7 +3279,23 @@ async function liftBenchmarkRows(env, clientIds) {
 // saved (exclude_id) is ignored. A first-ever result is not a PR (nothing to
 // beat yet); it becomes the baseline. -> { is_pr, previous } (previous in the
 // new result's unit for lifts, as a sort_value for benchmarks).
-async function checkPr(env, { client_id, movement_id, load, reps, scoring, sort_value, benchmark_id, workout_id, section_id, exclude_id, unit, level_id, rx } = {}) {
+// Lift PR rules, as Wodify counts them. A result is a PR when it is:
+//  - the heaviest weight ever for the lift ('weight'), or
+//  - the most weight at these reps, unless more weight was moved at more reps ('reps'), or
+//  - more sets than before at the same weight and reps ('volume').
+// A first-ever result is not a PR (nothing to beat yet).
+function liftPrKind(c, prev) {
+  if (!prev.length) return null;
+  const heaviest = Math.max(...prev.map((p) => p.load_lb));
+  const beaten = prev.some((p) => p.reps >= c.reps && p.load_lb >= c.load_lb - 0.01);
+  if (!beaten) return c.load_lb > heaviest + 0.01 ? 'weight' : 'reps';
+  const same = prev.filter((p) => p.reps === c.reps && Math.abs(p.load_lb - c.load_lb) < 0.01);
+  if (same.length && c.sets > Math.max(...same.map((p) => p.sets || 1))) return 'volume';
+  return null;
+}
+const LIFT_PR_RANK = { weight: 3, reps: 2, volume: 1 };
+
+async function checkPr(env, { client_id, movement_id, load, reps, sets, sets_detail, scoring, sort_value, benchmark_id, workout_id, section_id, exclude_id, unit, level_id, rx } = {}) {
   const none = { is_pr: false, previous: null };
   if (!client_id) return none;
   let section = null;
@@ -3273,11 +3308,29 @@ async function checkPr(env, { client_id, movement_id, load, reps, scoring, sort_
   const isLift = Number(load) > 0 && lift && (!section || section.kind === 'strength');
   if (isLift) {
     const u = (unit || sc?.unit) === 'kg' ? 'kg' : 'lb';
-    const r = Number(reps) > 0 ? Math.round(Number(reps)) : liftRepsOf(null, section);
-    const prev = (await liftRows(env, [client_id], lift)).filter((x) => x.id !== exclude_id && x.reps === r);
-    if (!prev.length) return none;
-    const best = Math.max(...prev.map((x) => x.load_lb));
-    return { is_pr: liftToLb(load, u) > best + 0.01, previous: liftRound(liftFromLb(best, u)) };
+    const prev = (await liftRows(env, [client_id], lift)).filter((x) => x.record_id !== exclude_id && x.id !== exclude_id);
+    // What was lifted: each set on its own (grouped by weight and reps), or sets x reps at one weight.
+    const tries = [];
+    if (Array.isArray(sets_detail) && sets_detail.length) {
+      const groups = new Map();
+      for (const x of sets_detail) {
+        const k = `${x.reps}@${x.load}`;
+        groups.set(k, { reps: Math.round(Number(x.reps)), load_lb: liftToLb(x.load, u), sets: (groups.get(k)?.sets || 0) + 1 });
+      }
+      tries.push(...groups.values());
+    } else {
+      const r = Number(reps) > 0 ? Math.round(Number(reps)) : liftRepsOf(null, section);
+      tries.push({ reps: r, load_lb: liftToLb(load, u), sets: Math.max(1, Math.round(Number(sets) || Number(sc?.sets) || 1)) });
+    }
+    let kind = null;
+    for (const t of tries) {
+      const k = liftPrKind(t, prev);
+      if (k && (!kind || LIFT_PR_RANK[k] > LIFT_PR_RANK[kind])) kind = k;
+    }
+    const top = tries.reduce((a, b) => (b.load_lb > a.load_lb ? b : a));
+    const atReps = prev.filter((x) => x.reps === top.reps);
+    const previous = atReps.length ? liftRound(liftFromLb(Math.max(...atReps.map((x) => x.load_lb)), u)) : null;
+    return { is_pr: !!kind, pr_kind: kind, previous };
   }
   const bench = benchmark_id || section?.benchmark_id || null;
   const sv = Number(sort_value);
@@ -3352,7 +3405,7 @@ function liftSummary(rows) {
 }
 
 const LIFT_DATE = /^\d{4}-\d{2}-\d{2}$/;
-const liftPublic = (e) => ({ id: e.id, client_id: e.client_id, movement_id: e.movement_id, date: e.date, load: e.load, unit: e.unit, reps: e.reps, note: e.note || '', is_pr: !!e.is_pr, created_date: e.created_date });
+const liftPublic = (e) => ({ id: e.id, client_id: e.client_id, movement_id: e.movement_id, date: e.date, load: e.load, unit: e.unit, reps: e.reps, sets: e.sets || 1, note: e.note || '', is_pr: !!e.is_pr, created_date: e.created_date });
 
 async function runLiftsFunction(name, payload, ctx) {
   const { env, user } = ctx;
@@ -3434,20 +3487,22 @@ async function runLiftsFunction(name, payload, ctx) {
       const unit = (p.unit ?? existing?.unit) === 'kg' ? 'kg' : 'lb';
       const reps = Number(p.reps ?? existing?.reps ?? 1);
       if (!Number.isInteger(reps) || reps < 1 || reps > 50) return { success: false, error: 'Reps must be a whole number from 1 to 50.' };
+      const sets = Number(p.sets ?? existing?.sets ?? 1);
+      if (!Number.isInteger(sets) || sets < 1 || sets > 30) return { success: false, error: 'Sets must be a whole number from 1 to 30.' };
       const date = p.date ?? existing?.date ?? programToday();
       if (!LIFT_DATE.test(String(date)) || date > programToday()) return { success: false, error: 'Pick a date that is today or earlier.' };
       const note = String(p.note ?? existing?.note ?? '').slice(0, 500);
       const clientId = existing ? existing.client_id : who.client.id;
-      const pr = await checkPr(env, { client_id: clientId, movement_id: movement.id, load, reps, unit, exclude_id: existing?.id });
-      const fields = { movement_id: movement.id, date, load, unit, reps, note, is_pr: pr.is_pr };
+      const pr = await checkPr(env, { client_id: clientId, movement_id: movement.id, load, reps, sets, unit, exclude_id: existing?.id });
+      const fields = { movement_id: movement.id, date, load, unit, reps, sets, note, is_pr: pr.is_pr };
       let entry;
       if (existing) entry = await patchEntity(env, existing, fields);
       else {
         const login = await clientLogin(env, who.client);
         entry = await insertEntity(env, 'LiftEntry', { client_id: clientId, user_email: login?.email || who.client.email || null, ...fields }, user.email);
       }
-      await audit(env, { actor: user.email, action: existing ? 'update' : 'create', target: 'LiftEntry', targetId: entry.id, detail: `${movement.name || 'lift'} ${load}${unit} x${reps}${pr.is_pr ? ' PR' : ''}`, request: null });
-      return { success: true, entry: liftPublic(entry), pr: pr.is_pr, previous: pr.previous };
+      await audit(env, { actor: user.email, action: existing ? 'update' : 'create', target: 'LiftEntry', targetId: entry.id, detail: `${movement.name || 'lift'} ${sets > 1 ? `${sets}x` : ''}${reps} @ ${load}${unit}${pr.is_pr ? ' PR' : ''}`, request: null });
+      return { success: true, entry: liftPublic(entry), pr: pr.is_pr, pr_kind: pr.pr_kind || null, previous: pr.previous };
     }
 
     case 'deleteLiftEntry': {
@@ -5565,7 +5620,24 @@ function wodifyScoring(c) {
   if (rt === 'each round') type = WODIFY_SCORING[String(c.each_round_type || '').toLowerCase()] || 'reps';
   if (!type) type = rt ? 'check' : 'none';
   const out = { type };
-  if (type === 'load') out.unit = /kg/i.test(c.uom_weight || '') ? 'kg' : 'lb';
+  if (type === 'load') {
+    out.unit = /kg/i.test(c.uom_weight || '') ? 'kg' : 'lb';
+    if (/variable/i.test(c.result_type || '')) {
+      // A weight for every set. Wodify keeps the set count only in the text ("4 sets / 10 reps").
+      out.per_set = true;
+      const text = wodifyText(c.description || '');
+      const sxr = /\b(\d{1,2})\s*[x×]\s*(\d{1,3})\b/i.exec(text);
+      if (sxr) { out.sets = Number(sxr[1]); out.reps = Number(sxr[2]); return out; }
+      const sets = /\b(\d{1,2})\s*sets?\b/i.exec(text);
+      if (sets) out.sets = Number(sets[1]);
+      const after = sets ? text.slice(sets.index + sets[0].length) : text;
+      const reps = /\b(\d{1,3})\s*(?:reps?\b|x\b)/i.exec(after) || /^\s*[/\n]*\s*(\d{1,3})\s+[A-Za-z]/.exec(after);
+      if (reps) out.reps = Number(reps[1]);
+    } else {
+      if (Number(c.reps) > 0) out.reps = Number(c.reps);
+      if (Number(c.sets) > 1) out.sets = Number(c.sets);
+    }
+  }
   if (type === 'distance') out.unit = /km/i.test(c.uom_distance || '') ? 'km' : /mi/i.test(c.uom_distance || '') ? 'mi' : 'm';
   if (type === 'calories') out.unit = 'cal';
   return out;
@@ -7536,12 +7608,34 @@ function normalizeScoreValue(scoring, raw) {
       return { value: { rounds, reps }, sort_value: rounds * 1000 + reps };
     }
     case 'load': {
-      const load = num(v.load);
-      if (!Number.isFinite(load) || load <= 0 || load > 5000) return { error: 'Enter the weight you lifted.' };
       const unit = LOAD_TO_LB[v.unit] ? v.unit : (LOAD_TO_LB[scoring.unit] ? scoring.unit : 'lb');
       const base = LOAD_TO_LB[scoring.unit] ? scoring.unit : 'lb';
       // Compared in the section's unit so lb and kg entries rank together.
-      return { value: { load: roundNum(load), unit }, sort_value: roundNum(unit === base ? load : (load * LOAD_TO_LB[unit]) / LOAD_TO_LB[base]) };
+      const inBase = (x) => roundNum(unit === base ? x : (x * LOAD_TO_LB[unit]) / LOAD_TO_LB[base]);
+      const wholeIn = (x, lo, hi) => Number.isInteger(num(x)) && num(x) >= lo && num(x) <= hi;
+      if (Array.isArray(v.sets_detail)) {
+        // A weight for every set: "3 reps @ 125, 3 reps @ 135, ..." The heaviest set ranks it.
+        const list = v.sets_detail.filter((x) => x && (x.load !== '' && x.load != null));
+        if (!list.length) return { error: 'Enter the weight for at least one set.' };
+        if (list.length > 30) return { error: 'That is more than 30 sets.' };
+        const sets = [];
+        for (const x of list) {
+          const l = num(x.load);
+          if (!Number.isFinite(l) || l <= 0 || l > 5000) return { error: 'Enter a weight for each set you did.' };
+          if (!wholeIn(x.reps, 1, 100)) return { error: 'Enter the reps for each set as a whole number.' };
+          sets.push({ reps: num(x.reps), load: roundNum(l) });
+        }
+        const best = sets.reduce((a, b) => (b.load > a.load || (b.load === a.load && b.reps > a.reps) ? b : a));
+        return { value: { sets_detail: sets, unit, load: best.load, reps: best.reps, sets: sets.length }, sort_value: inBase(best.load) };
+      }
+      const load = num(v.load);
+      if (!Number.isFinite(load) || load <= 0 || load > 5000) return { error: 'Enter the weight you lifted.' };
+      const value = { load: roundNum(load), unit };
+      const reps = v.reps === '' || v.reps == null ? scoring.reps : v.reps;
+      const sets = v.sets === '' || v.sets == null ? scoring.sets : v.sets;
+      if (reps != null) { if (!wholeIn(reps, 1, 100)) return { error: 'Reps must be a whole number.' }; value.reps = num(reps); }
+      if (sets != null) { if (!wholeIn(sets, 1, 30)) return { error: 'Sets must be a whole number from 1 to 30.' }; value.sets = num(sets); }
+      return { value, sort_value: inBase(load) };
     }
     case 'reps': {
       if (!whole(v.reps) || num(v.reps) === 0) return { error: 'Enter your reps as a whole number.' };
@@ -7573,7 +7667,15 @@ function scoreDisplay(scoring, value) {
   switch (scoring?.type) {
     case 'time': return v.capped ? `Capped, ${v.reps ?? 0} reps` : fmtClock(v.seconds);
     case 'rounds_reps': return `${v.rounds ?? 0} round${v.rounds === 1 ? '' : 's'}${v.reps ? ` + ${v.reps}` : ''}`;
-    case 'load': return `${v.load} ${v.unit || scoring.unit || 'lb'}`;
+    case 'load': {
+      const u = v.unit || scoring.unit || 'lb';
+      if (Array.isArray(v.sets_detail) && v.sets_detail.length) {
+        return v.sets_detail.map((x) => `${x.reps}×${x.load}`).join(', ') + ` ${u}`;
+      }
+      if (v.sets > 1 && v.reps) return `${v.sets}×${v.reps} @ ${v.load} ${u}`;
+      if (v.reps) return `${v.reps} @ ${v.load} ${u}`;
+      return `${v.load} ${u}`;
+    }
     case 'reps': return `${v.reps} reps`;
     case 'distance': return `${v.distance} ${v.unit || scoring.unit || 'm'}`;
     case 'calories': return `${v.calories} cal`;
@@ -7648,7 +7750,8 @@ async function logScore(env, user, payload) {
       // checkPr is defined by the LIFTS block once merged.
       pr = await checkPr(env, {
         client_id: clientId, movement_id: section.kind === 'strength' ? (section.movement_ids || [])[0] || null : null,
-        load: norm.value.load ?? null, unit: norm.value.unit || section.scoring?.unit || null, reps: norm.value.reps ?? null, scoring: section.scoring, sort_value: norm.sort_value,
+        load: norm.value.load ?? null, unit: norm.value.unit || section.scoring?.unit || null, reps: norm.value.reps ?? null,
+        sets: norm.value.sets ?? null, sets_detail: norm.value.sets_detail || null, scoring: section.scoring, sort_value: norm.sort_value,
         benchmark_id: section.benchmark_id || null, workout_id: workout.id, section_id: section.id, exclude_id: existing?.id || null,
         level_id: levelId, rx,
       });
@@ -7675,7 +7778,7 @@ async function logScore(env, user, payload) {
   if (isStaff(user) || who.guardianId) {
     await audit(env, { actor: user.email, action: existing ? 'score_updated' : 'score_logged', target: 'WorkoutScore', targetId: score.id, detail: `for ${who.client.full_name || clientId}`, request: null });
   }
-  return { success: true, score: { ...scoreOut(score, section), division_label: scoreLevelLabel(score, lc) }, pr: !!fields.is_pr, previous: pr?.previous ?? null, updated: !!existing };
+  return { success: true, score: { ...scoreOut(score, section), division_label: scoreLevelLabel(score, lc) }, pr: !!fields.is_pr, pr_kind: pr?.pr_kind || null, previous: pr?.previous ?? null, updated: !!existing };
 }
 
 async function deleteScore(env, user, payload) {

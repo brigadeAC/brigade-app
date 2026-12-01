@@ -146,6 +146,22 @@ function SectionCard({ section, index, count, lib, onChange, onMove, onRemove })
             </select>
           </div>
         )}
+        {section.scoring?.type === "load" && (
+          <>
+            <div className="space-y-1.5">
+              <Label className="text-xs">Sets</Label>
+              <Input type="number" min="1" max="30" inputMode="numeric" value={section.scoring?.sets || ""} placeholder="e.g. 5" onChange={(e) => setScoring("sets", Number(e.target.value) || undefined)} />
+            </div>
+            <div className="space-y-1.5">
+              <Label className="text-xs">Reps per set</Label>
+              <Input type="number" min="1" max="100" inputMode="numeric" value={section.scoring?.reps || ""} placeholder="e.g. 3" onChange={(e) => setScoring("reps", Number(e.target.value) || undefined)} />
+            </div>
+            <label className="col-span-2 flex items-center gap-2 text-sm text-foreground">
+              <input type="checkbox" checked={!!section.scoring?.per_set} onChange={(e) => setScoring("per_set", e.target.checked || undefined)} />
+              Members log a weight for every set (e.g. 5-5-3-3-1 or building sets)
+            </label>
+          </>
+        )}
         {section.scoring?.type === "rounds_reps" && (
           <div className="space-y-1.5">
             <Label className="text-xs">Reps per round</Label>

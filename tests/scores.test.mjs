@@ -243,3 +243,35 @@ test('weekly streak counts consecutive weeks with a score or check-in', async ()
   // Others cannot read it.
   assert.equal((await api.fn('weeklyStreak', { client_id: fay.client.id }, m.ava.token)).success, false);
 });
+
+test('strength: a weight for every set, sets x reps, and Wodify-style lift PRs from class scores', async () => {
+  const lib = await api.fn('workoutLibrary', {}, admin.token);
+  const squat = lib.movements.find((x) => x.name === 'Back Squat');
+  const mk = (date, scoring, title) => api.create('Workout', {
+    date, class_type_id: null, title, status: 'published', publish_at: null, coach_notes: '',
+    sections: [{ id: 'st', kind: 'strength', title: 'Back Squat', description: 'Build', scoring, movement_ids: [squat.id], benchmark_id: null }],
+  }, admin.token);
+  await addMember('hal', 'Reed');
+  const w1 = await mk(addDays(today, -2), { type: 'load', unit: 'lb', sets: 3, reps: 3, per_set: true }, 'Squat day 1');
+  const r1 = await log(m.hal, w1, 'st', { unit: 'lb', sets_detail: [{ reps: 3, load: 135 }, { reps: 3, load: 145 }, { reps: 3, load: 155 }] }, { division: undefined });
+  assert.equal(r1.success, true, r1.error);
+  assert.equal(r1.score.display, '3×135, 3×145, 3×155 lb');
+  assert.equal(r1.score.sort_value, 155);
+  assert.equal(r1.pr, false, 'first time: the baseline');
+  assert.equal((await log(m.hal, w1, 'st', { unit: 'lb', sets_detail: [{ reps: 0, load: 135 }] }, { division: undefined })).success, false, 'reps must be 1+');
+  const hist = await api.fn('liftHistory', { movement_id: squat.id }, m.hal.token);
+  assert.deepEqual(hist.entries.map((e) => `${e.reps}@${e.load}`).sort(), ['3@135', '3@145', '3@155'], 'each set is its own entry');
+
+  const w2 = await mk(addDays(today, -1), { type: 'load', unit: 'lb', sets: 3, reps: 3, per_set: true }, 'Squat day 2');
+  const r2 = await log(m.hal, w2, 'st', { unit: 'lb', sets_detail: [{ reps: 3, load: 145 }, { reps: 3, load: 155 }, { reps: 3, load: 155 }] }, { division: undefined });
+  assert.equal(r2.pr, true);
+  assert.equal(r2.pr_kind, 'volume', 'two sets of 3 at 155 beats one');
+
+  const w3 = await mk(today, { type: 'load', unit: 'lb', sets: 5, reps: 3 }, 'Squat day 3');
+  const r3 = await log(m.hal, w3, 'st', { load: 165, unit: 'lb' }, { division: undefined });
+  assert.equal(r3.success, true, r3.error);
+  assert.equal(r3.score.display, '5×3 @ 165 lb', 'sets and reps come from the prescription');
+  assert.equal(r3.score.value.sets, 5);
+  assert.equal(r3.pr, true);
+  assert.equal(r3.pr_kind, 'weight');
+});

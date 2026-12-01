@@ -94,14 +94,14 @@ function PercentChart({ initial, initialUnit = "lb", title = "Percentages" }) {
 function LogLiftDialog({ open, onOpenChange, movements, defaultMovementId, clientId, onSaved }) {
   const [form, setForm] = useState(null);
   const [saving, setSaving] = useState(false);
-  const f = form || { movement_id: defaultMovementId || "", load: "", unit: "lb", reps: "1", date: todayKey(), note: "" };
+  const f = form || { movement_id: defaultMovementId || "", load: "", unit: "lb", reps: "1", sets: "1", date: todayKey(), note: "" };
   const set = (k, v) => setForm({ ...f, [k]: v });
   const close = (v) => { if (!v) setForm(null); onOpenChange(v); };
   const submit = async (e) => {
     e.preventDefault();
     setSaving(true);
     try {
-      const r = await call("saveLiftEntry", { ...f, load: Number(f.load), reps: Number(f.reps), ...(clientId ? { client_id: clientId } : {}) });
+      const r = await call("saveLiftEntry", { ...f, load: Number(f.load), reps: Number(f.reps), sets: Number(f.sets || 1), ...(clientId ? { client_id: clientId } : {}) });
       if (r.pr) toast.success(`New PR! Up from ${fmtLoad(r.previous)} ${f.unit}.`);
       else toast.success("Lift saved.");
       onSaved(r.entry);
@@ -141,7 +141,11 @@ function LogLiftDialog({ open, onOpenChange, movements, defaultMovementId, clien
               <div><UnitToggle value={f.unit} onChange={(u) => set("unit", u)} /></div>
             </div>
             <div className="space-y-1">
-              <Label htmlFor="lift-reps">Reps</Label>
+              <Label htmlFor="lift-sets">Sets</Label>
+              <Input id="lift-sets" type="number" inputMode="numeric" min="1" max="30" step="1" value={f.sets ?? "1"} onChange={(e) => set("sets", e.target.value)} />
+            </div>
+            <div className="space-y-1">
+              <Label htmlFor="lift-reps">Reps per set</Label>
               <Input id="lift-reps" type="number" inputMode="numeric" min="1" max="50" step="1" required value={f.reps} onChange={(e) => set("reps", e.target.value)} />
             </div>
             <div className="space-y-1">
@@ -249,7 +253,7 @@ function LiftDetail({ movementId, clientId, onBack, onLog }) {
               <li key={e.id} className="py-2 flex items-center gap-3">
                 <div className="flex-1 min-w-0">
                   <div className="font-medium">
-                    {fmtLoad(e.load)} {e.unit} × {e.reps}
+                    {e.sets > 1 ? `${e.sets} × ` : ""}{e.reps} @ {fmtLoad(e.load)} {e.unit}
                     {e.is_pr && <span className="ml-2 inline-flex items-center gap-0.5 rounded-full bg-amber-500/15 px-2 py-0.5 text-xs font-semibold text-amber-600 dark:text-amber-400"><Trophy className="w-3 h-3" /> PR</span>}
                   </div>
                   <div className="text-xs text-muted-foreground truncate">
