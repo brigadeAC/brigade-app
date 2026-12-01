@@ -9711,6 +9711,17 @@ export async function onRequest(context) {
     });
   }
 
+  // Health check for uptime monitors and after a restore: is the app up and can it read the database?
+  if (segs[0] === 'health' && (method === 'GET' || method === 'HEAD')) {
+    let db = false; let users = 0;
+    try { users = (await env.DB.prepare('SELECT COUNT(*) AS n FROM users').first())?.n || 0; db = true; } catch { db = false; }
+    const configured = !!env.AUTH_SECRET && !!env.FILES;
+    const ok = db && users > 0 && configured;
+    return new Response(JSON.stringify({ ok, db, has_accounts: users > 0, configured, time: new Date().toISOString() }), {
+      status: ok ? 200 : 503, headers: { 'content-type': 'application/json', 'cache-control': 'no-store' },
+    });
+  }
+
   if (!env.AUTH_SECRET && !/^(localhost|127\.0\.0\.1)$/.test(url.hostname)) return err('Server is missing AUTH_SECRET.', 500);
 
   try {
