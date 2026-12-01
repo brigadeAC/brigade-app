@@ -5625,7 +5625,7 @@ function wodifyScoring(c) {
     if (/variable/i.test(c.result_type || '')) {
       // A weight for every set. Wodify keeps the set count only in the text ("4 sets / 10 reps").
       out.per_set = true;
-      const text = wodifyText(c.description || '');
+      const text = [c.prefix_text, c.description, c.comment].map((x) => wodifyText(x || '')).join('\n');
       const sxr = /\b(\d{1,2})\s*[x×]\s*(\d{1,3})\b/i.exec(text);
       if (sxr) { out.sets = Number(sxr[1]); out.reps = Number(sxr[2]); return out; }
       const sets = /\b(\d{1,2})\s*sets?\b/i.exec(text);
@@ -5650,7 +5650,9 @@ function wodifyKind(name, header, scoring, componentType) {
     if (/wod|workout|metcon|conditioning|challenge/.test(n)) return 'metcon';
     return null;
   };
-  const own = byName(String(name || '').toLowerCase());
+  let own = byName(String(name || '').toLowerCase());
+  // A part named after a lift but scored for time or rounds ("Upper Press and Pull" for time) is a workout.
+  if (own === 'strength' && !/weightlifting/i.test(componentType || '') && ['time', 'rounds_reps', 'reps', 'calories', 'distance'].includes(scoring.type)) own = 'metcon';
   if (own) return own;
   if (/weightlifting/i.test(componentType || '') || scoring.type === 'load') return 'strength';
   if (['time', 'rounds_reps', 'reps', 'calories', 'distance'].includes(scoring.type)) return 'metcon';
