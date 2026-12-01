@@ -19,7 +19,7 @@ export const SCORING_TYPES = [
   { value: "check", label: "Done / not done" },
   { value: "none", label: "No score" },
 ];
-export const UNITS = ["lb", "kg", "m", "km", "mi", "cal"];
+export const UNITS = ["lb", "kg", "m", "km", "mi", "in", "ft", "cal"];
 export const MOVEMENT_CATEGORIES = [
   { value: "weightlifting", label: "Weightlifting" },
   { value: "gymnastics", label: "Gymnastics" },

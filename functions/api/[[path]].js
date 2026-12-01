@@ -919,7 +919,7 @@ const SCORING_TYPES = new Set(['time', 'rounds_reps', 'load', 'reps', 'distance'
 const ROUND_METRICS = new Set(['time', 'reps', 'load', 'calories', 'distance']);
 // Lower is better for times (For time, or Each Round scored in time).
 const scoringLowerIsBetter = (sc) => (typeof sc?.lower_is_better === 'boolean' ? sc.lower_is_better : sc?.type === 'time' || (sc?.type === 'each_round' && (sc.round_metric || 'time') === 'time'));
-const SCORING_UNITS = new Set(['lb', 'kg', 'm', 'km', 'mi', 'cal']);
+const SCORING_UNITS = new Set(['lb', 'kg', 'm', 'km', 'mi', 'in', 'ft', 'cal']);
 const MOVEMENT_CATEGORIES = new Set(['weightlifting', 'gymnastics', 'monostructural', 'other']);
 const BENCHMARK_KINDS = new Set(['girl', 'hero', 'open', 'lift', 'other']);
 const WORKOUT_PUBLISH_DEFAULTS = { workout_publish_days_before: 1, workout_publish_time: '20:00' };
@@ -951,7 +951,7 @@ function normalizeScoring(s) {
     const rounds = Math.round(Number(src.rounds));
     if (rounds >= 1 && rounds <= 50) out.rounds = rounds;
     if (out.round_metric === 'load') out.unit = SCORING_UNITS.has(src.unit) && ['lb', 'kg'].includes(src.unit) ? src.unit : 'lb';
-    if (out.round_metric === 'distance') out.unit = SCORING_UNITS.has(src.unit) && ['m', 'km', 'mi'].includes(src.unit) ? src.unit : 'm';
+    if (out.round_metric === 'distance') out.unit = SCORING_UNITS.has(src.unit) && ['m', 'km', 'mi', 'in', 'ft'].includes(src.unit) ? src.unit : 'm';
   }
   const cap = Number(src.time_cap_sec);
   if (Number.isFinite(cap) && cap > 0) out.time_cap_sec = Math.round(cap);
@@ -5640,7 +5640,7 @@ function wodifyScoring(c) {
     const rounds = Number(c.rounds) > 1 ? Number(c.rounds) : m ? Number(m[1]) : null;
     if (rounds && rounds <= 50) out.rounds = rounds;
     if (metric === 'load') out.unit = /kg/i.test(c.uom_weight || '') ? 'kg' : 'lb';
-    if (metric === 'distance') out.unit = /km/i.test(c.uom_distance || '') ? 'km' : /mi/i.test(c.uom_distance || '') ? 'mi' : 'm';
+    if (metric === 'distance') out.unit = /inch/i.test(c.uom_distance || '') ? 'in' : /feet|foot|\bft\b/i.test(c.uom_distance || '') ? 'ft' : /km|kilomet/i.test(c.uom_distance || '') ? 'km' : /mile/i.test(c.uom_distance || '') ? 'mi' : 'm';
     return out;
   }
   if (!type) type = rt ? 'check' : 'none';
@@ -5663,7 +5663,7 @@ function wodifyScoring(c) {
       if (Number(c.sets) > 1) out.sets = Number(c.sets);
     }
   }
-  if (type === 'distance') out.unit = /km/i.test(c.uom_distance || '') ? 'km' : /mi/i.test(c.uom_distance || '') ? 'mi' : 'm';
+  if (type === 'distance') out.unit = /inch/i.test(c.uom_distance || '') ? 'in' : /feet|foot|\bft\b/i.test(c.uom_distance || '') ? 'ft' : /km|kilomet/i.test(c.uom_distance || '') ? 'km' : /mile/i.test(c.uom_distance || '') ? 'mi' : 'm';
   if (type === 'calories') out.unit = 'cal';
   return out;
 }
@@ -5707,6 +5707,9 @@ function wodifySplitVersions(text, levels) {
     const chunk = lines.slice(m.i, end).join('\n').trim();
     out[m.id] = out[m.id] ? `${out[m.id]}\n\n${chunk}` : chunk;
   });
+  // A version written as one line ("RX+ = (95/65)") changes the main version: show both.
+  const main = Object.values(out).find((t) => t.includes('\n'));
+  if (main) for (const [id, t] of Object.entries(out)) if (!t.includes('\n') && /^[^=]{1,40}\s=\s/.test(t)) out[id] = `${main}\n\n${t}`;
   return out;
 }
 
@@ -7592,7 +7595,7 @@ const SCORE_CAP_PENALTY = 1e7; // capped time scores rank below every finisher, 
 const SCORE_COMMENT_MAX = 280;
 const SCORED_TYPES = new Set(['time', 'rounds_reps', 'load', 'reps', 'distance', 'calories', 'each_round', 'check']);
 const LOAD_TO_LB = { lb: 1, kg: 2.20462 };
-const DIST_TO_M = { m: 1, km: 1000, mi: 1609.344 };
+const DIST_TO_M = { m: 1, km: 1000, mi: 1609.344, in: 0.0254, ft: 0.3048 };
 
 // Members see a workout once it is published and its publish time has passed.
 const scoreWorkoutVisible = (w, nowMs = Date.now()) => !!w && w.status === 'published'
