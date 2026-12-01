@@ -9357,9 +9357,20 @@ async function invokeLLM(payload, env) {
 
 /* ------------------------------- router --------------------------------- */
 
+// SCHEMA_VERSION: bump this whenever you add/alter a table, index, column, or
+// seed (anything ensureSchema runs, including PASSKEY_SCHEMA, GUARDIAN_SCHEMA,
+// seedCoachingContent, ensureWorkoutLibrary and their seed lists). Databases
+// already at this version skip all of it on cold start. After bumping, run
+// `npm test`: tests/schema.test.mjs prints the new hash to paste below.
+const SCHEMA_VERSION = 1; // schema hash: 08e619cd4f2d
+
 let schemaReady = false;
 async function ensureSchema(env) {
   if (schemaReady) return;
+  // One cheap read per isolate. A brand-new database has no app_state table yet,
+  // so the read fails and we fall through to the full (idempotent) setup.
+  const applied = await env.DB.prepare(`SELECT value FROM app_state WHERE key = 'schema_version'`).first().catch(() => null);
+  if (Number(applied?.value) >= SCHEMA_VERSION) { schemaReady = true; return; }
   const stmts = [
     `CREATE TABLE IF NOT EXISTS users (
       id TEXT PRIMARY KEY, email TEXT UNIQUE NOT NULL, password_hash TEXT NOT NULL,
@@ -9391,6 +9402,13 @@ async function ensureSchema(env) {
   for (const s of stmts) await env.DB.prepare(s).run();
   await seedCoachingContent(env);
   await ensureWorkoutLibrary(env); // Phase 3 editor: sample movements + benchmarks
+  // Record the version, never lowering it (an older isolate finishing late
+  // must not undo a newer deploy's record).
+  await env.DB.prepare(
+    `INSERT INTO app_state (key, value, updated_date) VALUES ('schema_version', ?1, ?2)
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_date = excluded.updated_date
+     WHERE CAST(app_state.value AS INTEGER) < CAST(excluded.value AS INTEGER)`
+  ).bind(String(SCHEMA_VERSION), nowISO()).run();
   schemaReady = true;
 }
 
