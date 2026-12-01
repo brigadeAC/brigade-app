@@ -6,7 +6,7 @@ import { PASSKEY_SCHEMA, appOrigin, passkeyRoute, removePasskeys } from "../_lib
 //   env.DB          D1 database
 //   env.FILES       R2 bucket (optional; uploads fall back to data URLs if absent)
 //   env.AUTH_SECRET string used to sign JWTs
-//   env.PUBLIC_R2_URL  optional public base URL for the R2 bucket
+//   env.PUBLIC_R2_URL  legacy public base URL for the R2 bucket (still read for old records; new uploads use /api/files)
 //   env.LLM_API_KEY / env.LLM_MODEL  optional Anthropic key to enable InvokeLLM
 
 const enc = new TextEncoder();
@@ -152,6 +152,50 @@ async function currentUser(request, env) {
   u.role = resolveRole(env, u.email, u.role);
   return attachRights(env, u);
 }
+
+/* ---------------------------- signed file links --------------------------- */
+// Uploaded files (photos, waivers, medical releases) are stored in records as the
+// plain, stable path .../api/files/uploads/<key>. On the way out of the API every
+// such path gets ?exp=&sig= added (HMAC over key+expiry with a sub-key of
+// AUTH_SECRET); on the way in that query is stripped again, so the database only
+// ever holds plain paths (backups grep for them). The file route serves a file
+// to a valid signature or a signed-in request; a leaked link dies within a day.
+const FILE_LINK_TTL_SEC = 12 * 3600;
+const FILE_LINK_BUCKET_SEC = 3600; // links stay identical for an hour, so browsers can cache them
+const FILE_KEY_CHARS = '[A-Za-z0-9._~%/-]+';
+const FILE_URL_RE = new RegExp(`/api/files/(uploads/${FILE_KEY_CHARS})(\\?exp=\\d+&sig=[A-Za-z0-9_-]+)?`, 'g');
+const SIGNED_FILE_URL_RE = new RegExp(`(/api/files/uploads/${FILE_KEY_CHARS})\\?exp=\\d+&sig=[A-Za-z0-9_-]+`, 'g');
+let fileKeyCache = null;
+async function fileSigningKey(env) {
+  const secret = authSecret(env);
+  if (fileKeyCache?.secret === secret) return fileKeyCache.key;
+  const raw = await crypto.subtle.sign('HMAC', await hmacKey(secret), enc.encode('files'));
+  const key = await crypto.subtle.importKey('raw', raw, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']);
+  fileKeyCache = { secret, key };
+  return key;
+}
+async function fileSig(env, key, exp) {
+  return b64url(await crypto.subtle.sign('HMAC', await fileSigningKey(env), enc.encode(`${key}:${exp}`)));
+}
+async function fileSigOk(env, key, exp, sig) {
+  if (!key || !sig || !Number.isFinite(exp) || exp < Date.now() / 1000) return false;
+  try {
+    return await crypto.subtle.verify('HMAC', await fileSigningKey(env), b64urlToBytes(sig), enc.encode(`${key}:${exp}`));
+  } catch {
+    return false;
+  }
+}
+const fileLinkExp = () => Math.ceil((Date.now() / 1000 + FILE_LINK_TTL_SEC) / FILE_LINK_BUCKET_SEC) * FILE_LINK_BUCKET_SEC;
+// Adds a fresh signature to every upload path in a block of text (a JSON response body).
+async function signFileUrls(env, text) {
+  if (!text.includes('/api/files/uploads/')) return text;
+  const exp = fileLinkExp();
+  const sigs = new Map();
+  for (const m of text.matchAll(FILE_URL_RE)) if (!sigs.has(m[1])) sigs.set(m[1], await fileSig(env, m[1], exp));
+  return text.replace(FILE_URL_RE, (_, key) => `/api/files/${key}?exp=${exp}&sig=${sigs.get(key)}`);
+}
+// Removes our signature from every upload path in a block of text (a JSON request body).
+const unsignFileUrls = (text) => text.replace(SIGNED_FILE_URL_RE, '$1');
 
 /* ---------------------------- account links ------------------------------ */
 // One-time links for joining (invite) and resetting a password (reset). Only a
@@ -9751,7 +9795,28 @@ async function seedCoachingContent(env) {
   }
 }
 
+// Every request passes through here: upload links lose their signature on the way
+// in (so records store plain paths) and get a fresh one on the way out.
 export async function onRequest(context) {
+  let { request } = context;
+  const { env } = context;
+  const ctype = (request.headers.get('content-type') || '').toLowerCase();
+  if (['POST', 'PUT', 'PATCH'].includes(request.method.toUpperCase()) && (ctype.includes('json') || ctype.startsWith('text/'))) {
+    const text = await request.clone().text();
+    const plain = unsignFileUrls(text);
+    if (plain !== text) request = new Request(request, { body: plain });
+  }
+  const res = await handleRequest({ request, env, waitUntil: context.waitUntil ? (p) => context.waitUntil(p) : null });
+  if (!env.AUTH_SECRET || !(res.headers.get('content-type') || '').includes('application/json')) return res;
+  const body = await res.text();
+  const signed = await signFileUrls(env, body);
+  if (signed === body) return new Response(body, res);
+  const headers = new Headers(res.headers);
+  headers.delete('content-length');
+  return new Response(signed, { status: res.status, statusText: res.statusText, headers });
+}
+
+async function handleRequest(context) {
   const { request, env } = context;
   // Lets slow side work (push delivery) finish after the response is sent.
   if (context.waitUntil) env.__waitUntil = (p) => context.waitUntil(p);
@@ -10263,8 +10328,9 @@ export async function onRequest(context) {
         const key = `uploads/${user.id}/${uid()}-${(file.name || 'file').replace(/[^\w.-]/g, '_')}`;
         if (env.FILES) {
           await env.FILES.put(key, file.stream(), { httpMetadata: { contentType: file.type } });
-          const base = env.PUBLIC_R2_URL ? env.PUBLIC_R2_URL.replace(/\/$/, '') : `${url.origin}/api/files`;
-          const fileUrl = `${base}/${key}`;
+          // Always the app's own file route (never a public bucket URL), so the link is signed on
+          // the way out and stops working for people who aren't signed in.
+          const fileUrl = `${url.origin}/api/files/${key}`;
           return json({ file_url: fileUrl, url: fileUrl, data: { file_url: fileUrl } });
         }
         // No R2 bound: return an inline data URL so previews still work in dev.
@@ -10467,11 +10533,14 @@ export async function onRequest(context) {
       return json(result);
     }
 
-    /* ---- R2 file serving (fallback when no public bucket URL) ---- */
+    /* ---- R2 file serving: a signed link (see signFileUrls) or a signed-in request ---- */
     if (segs[0] === 'files' || url.pathname.startsWith('/files/')) {
       if (!env.FILES) return err('File storage not configured.', 404);
       const key = url.pathname.replace(/^\/(api\/)?files\//, '');
       if (key.startsWith('chat/') || key.includes('..')) return err('Not found.', 404); // Messaging: chat media only via signed links
+      let allowed = await fileSigOk(env, key, Number(url.searchParams.get('exp')), url.searchParams.get('sig') || '');
+      if (!allowed && bearer(request)) allowed = !!(await currentUser(request, env));
+      if (!allowed) return err('This link has expired. Open it again from the app.', 403);
       const obj = await env.FILES.get(key);
       if (!obj) return err('Not found.', 404);
       const headers = new Headers();

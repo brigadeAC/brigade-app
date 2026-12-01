@@ -598,7 +598,7 @@ export default function Resources() {
                   rel="noopener noreferrer"
                   className="flex items-center gap-3 p-4 bg-secondary rounded-xl hover:bg-accent border border-border transition-colors group">
 
-                      <div className="text-sm flex-1 truncate text-primary group-hover:text-primary">{url.split('/').pop()}</div>
+                      <div className="text-sm flex-1 truncate text-primary group-hover:text-primary">{url.split('?')[0].split('/').pop()}</div>
                       <ExternalLink className="w-4 h-4 text-muted-foreground group-hover:text-foreground" />
                     </a>
                 )}
@@ -1095,7 +1095,7 @@ export default function Resources() {
               <div className="space-y-3">
                 {formData.file_urls.map((url, index) =>
                 <div key={index} className="flex items-center gap-3 p-3 bg-slate-50 rounded-lg">
-                    <div className="flex-1 text-sm truncate">{url.split('/').pop()}</div>
+                    <div className="flex-1 text-sm truncate">{url.split('?')[0].split('/').pop()}</div>
                     <Button
                     type="button"
                     variant="ghost"

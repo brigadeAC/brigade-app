@@ -430,7 +430,7 @@ export default function ClientResources() {
                     className="flex items-center gap-2 p-3 bg-secondary rounded-lg hover:bg-gray-700 transition-colors text-primary text-sm"
                   >
                     <FileText className="w-4 h-4" />
-                    <span className="truncate">{url.split('/').pop()}</span>
+                    <span className="truncate">{url.split('?')[0].split('/').pop()}</span>
                     <ExternalLink className="w-3 h-3 ml-auto flex-shrink-0" />
                   </a>
                 ))}
