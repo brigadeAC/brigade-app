@@ -914,7 +914,11 @@ async function listEntities(env, type, { filter = {}, sort, limit, user }) {
 // Coaches with programs.manage write them; members see a workout only once it
 // is published and its publish time has passed, and never see coach_notes.
 const WORKOUT_SECTION_KINDS = new Set(['warmup', 'strength', 'metcon', 'accessory', 'other']);
-const SCORING_TYPES = new Set(['time', 'rounds_reps', 'load', 'reps', 'distance', 'calories', 'check', 'none']);
+const SCORING_TYPES = new Set(['time', 'rounds_reps', 'load', 'reps', 'distance', 'calories', 'each_round', 'check', 'none']);
+// Each Round (and Wodify's Sets & Max Reps): a score for every round or set, in one of these.
+const ROUND_METRICS = new Set(['time', 'reps', 'load', 'calories', 'distance']);
+// Lower is better for times (For time, or Each Round scored in time).
+const scoringLowerIsBetter = (sc) => (typeof sc?.lower_is_better === 'boolean' ? sc.lower_is_better : sc?.type === 'time' || (sc?.type === 'each_round' && (sc.round_metric || 'time') === 'time'));
 const SCORING_UNITS = new Set(['lb', 'kg', 'm', 'km', 'mi', 'cal']);
 const MOVEMENT_CATEGORIES = new Set(['weightlifting', 'gymnastics', 'monostructural', 'other']);
 const BENCHMARK_KINDS = new Set(['girl', 'hero', 'open', 'lift', 'other']);
@@ -941,9 +945,17 @@ function normalizeScoring(s) {
   const src = s && typeof s === 'object' ? s : {};
   const type = SCORING_TYPES.has(src.type) ? src.type : 'none';
   const out = { type, lower_is_better: type === 'time' };
+  if (type === 'each_round') {
+    out.round_metric = ROUND_METRICS.has(src.round_metric) ? src.round_metric : 'time';
+    out.lower_is_better = out.round_metric === 'time';
+    const rounds = Math.round(Number(src.rounds));
+    if (rounds >= 1 && rounds <= 50) out.rounds = rounds;
+    if (out.round_metric === 'load') out.unit = SCORING_UNITS.has(src.unit) && ['lb', 'kg'].includes(src.unit) ? src.unit : 'lb';
+    if (out.round_metric === 'distance') out.unit = SCORING_UNITS.has(src.unit) && ['m', 'km', 'mi'].includes(src.unit) ? src.unit : 'm';
+  }
   const cap = Number(src.time_cap_sec);
   if (Number.isFinite(cap) && cap > 0) out.time_cap_sec = Math.round(cap);
-  if (SCORING_UNITS.has(src.unit)) out.unit = src.unit;
+  if (SCORING_UNITS.has(src.unit) && type !== 'each_round') out.unit = src.unit;
   const rpr = Number(src.reps_per_round);
   if (type === 'rounds_reps' && Number.isFinite(rpr) && rpr > 0) out.reps_per_round = Math.round(rpr);
   if (type === 'load') {
@@ -958,8 +970,8 @@ function normalizeScoring(s) {
   else if (src.rx === false || !RX_DEFAULT_TYPES.has(type)) out.rx = false;
   return out;
 }
-const RX_DEFAULT_TYPES = new Set(['time', 'rounds_reps', 'reps', 'calories', 'distance']);
-const SCORING_RX_ALLOWED = new Set(['time', 'rounds_reps', 'reps', 'calories', 'distance', 'load']);
+const RX_DEFAULT_TYPES = new Set(['time', 'rounds_reps', 'reps', 'calories', 'distance', 'each_round']);
+const SCORING_RX_ALLOWED = new Set(['time', 'rounds_reps', 'reps', 'calories', 'distance', 'load', 'each_round']);
 // Does this part ask Rx? Older parts saved before the rule follow the default for their type.
 const sectionAsksRx = (s) => s?.scoring?.rx === true || (s?.scoring?.rx !== false && RX_DEFAULT_TYPES.has(s?.scoring?.type));
 // Does this part come in versions (Freedom / Independence / Liberty)? Warm-ups and strength usually don't.
@@ -3269,7 +3281,7 @@ async function liftBenchmarkRows(env, clientIds) {
       id: score.id, benchmark_id: section.benchmark_id, date: score.date || workout.date, sort_value: Number(score.sort_value),
       value: score.value || {}, division: score.division || null, level_id: score.level_id || null, rx: score.rx ?? LEGACY_DIVISION[score.division]?.rx ?? null,
       scoring: section.scoring || null, is_pr: !!score.is_pr,
-      lower_is_better: section.scoring?.lower_is_better ?? section.scoring?.type === 'time', title: section.title || workout.title || '',
+      lower_is_better: scoringLowerIsBetter(section.scoring), title: section.title || workout.title || '',
     }));
 }
 
@@ -3339,7 +3351,7 @@ async function checkPr(env, { client_id, movement_id, load, reps, sets, sets_det
   if (lower == null) {
     const b = await getEntityById(env, 'Benchmark', bench);
     const bs = b?.scoring || sc;
-    lower = bs?.lower_is_better ?? bs?.type === 'time';
+    lower = scoringLowerIsBetter(bs);
   }
   // Workout PRs: only results done Rx count (as in Wodify), compared within the same version.
   if (rx === false) return none;
@@ -5617,7 +5629,19 @@ const WODIFY_SCORING = {
 function wodifyScoring(c) {
   const rt = String(c.result_type || '').toLowerCase();
   let type = WODIFY_SCORING[rt];
-  if (rt === 'each round') type = WODIFY_SCORING[String(c.each_round_type || '').toLowerCase()] || 'reps';
+  if (rt === 'each round' || rt.startsWith('each round') || rt === 'sets & max reps') {
+    // A score for every round/set. The metric comes from Wodify's each_round_type ("Time", "Reps"...).
+    const et = String(c.each_round_type || (rt.startsWith('each round for ') ? rt.slice(15) : rt === 'sets & max reps' ? 'reps' : '')).toLowerCase();
+    const metric = { time: 'time', reps: 'reps', weight: 'load', calories: 'calories', distance: 'distance' }[et] || (et ? 'reps' : 'time');
+    const out = { type: 'each_round', round_metric: metric };
+    const text = [c.prefix_text, c.description].map((x) => wodifyText(x || '')).join('\n');
+    const m = /\b(\d{1,2})\s*(?:sets|rounds|intervals)\b/i.exec(text) || /\(\s*(\d{1,2})\s*sets?\s*\)/i.exec(text);
+    const rounds = Number(c.rounds) > 1 ? Number(c.rounds) : m ? Number(m[1]) : null;
+    if (rounds && rounds <= 50) out.rounds = rounds;
+    if (metric === 'load') out.unit = /kg/i.test(c.uom_weight || '') ? 'kg' : 'lb';
+    if (metric === 'distance') out.unit = /km/i.test(c.uom_distance || '') ? 'km' : /mi/i.test(c.uom_distance || '') ? 'mi' : 'm';
+    return out;
+  }
   if (!type) type = rt ? 'check' : 'none';
   const out = { type };
   if (type === 'load') {
@@ -5652,10 +5676,10 @@ function wodifyKind(name, header, scoring, componentType) {
   };
   let own = byName(String(name || '').toLowerCase());
   // A part named after a lift but scored for time or rounds ("Upper Press and Pull" for time) is a workout.
-  if (own === 'strength' && !/weightlifting/i.test(componentType || '') && ['time', 'rounds_reps', 'reps', 'calories', 'distance'].includes(scoring.type)) own = 'metcon';
+  if (own === 'strength' && !/weightlifting/i.test(componentType || '') && ['time', 'rounds_reps', 'reps', 'calories', 'distance', 'each_round'].includes(scoring.type)) own = 'metcon';
   if (own) return own;
   if (/weightlifting/i.test(componentType || '') || scoring.type === 'load') return 'strength';
-  if (['time', 'rounds_reps', 'reps', 'calories', 'distance'].includes(scoring.type)) return 'metcon';
+  if (['time', 'rounds_reps', 'reps', 'calories', 'distance', 'each_round'].includes(scoring.type)) return 'metcon';
   return byName(String(header || '').toLowerCase()) || 'other';
 }
 
@@ -7565,7 +7589,7 @@ const SCORE_DIVISIONS = ['rx_plus', 'rx', 'scaled'];
 const SCORE_DIVISION_LABEL = { rx_plus: 'Rx+', rx: 'Rx', scaled: 'Scaled' };
 const SCORE_CAP_PENALTY = 1e7; // capped time scores rank below every finisher, more reps first
 const SCORE_COMMENT_MAX = 280;
-const SCORED_TYPES = new Set(['time', 'rounds_reps', 'load', 'reps', 'distance', 'calories', 'check']);
+const SCORED_TYPES = new Set(['time', 'rounds_reps', 'load', 'reps', 'distance', 'calories', 'each_round', 'check']);
 const LOAD_TO_LB = { lb: 1, kg: 2.20462 };
 const DIST_TO_M = { m: 1, km: 1000, mi: 1609.344 };
 
@@ -7639,6 +7663,25 @@ function normalizeScoreValue(scoring, raw) {
       if (sets != null) { if (!wholeIn(sets, 1, 30)) return { error: 'Sets must be a whole number from 1 to 30.' }; value.sets = num(sets); }
       return { value, sort_value: inBase(load) };
     }
+    case 'each_round': {
+      // One number per round or set. Ranked by the total (time: lower is better), or the heaviest round for weight.
+      const metric = scoring.round_metric || 'time';
+      const list = (Array.isArray(v.rounds) ? v.rounds : []).slice(0, 50);
+      const vals = [];
+      for (const x of list) {
+        if (x === '' || x === null || x === undefined) continue;
+        const n = num(x);
+        if (!Number.isFinite(n) || n <= 0) return { error: metric === 'time' ? 'Enter each round as minutes and seconds.' : 'Enter a number above 0 for each round you did.' };
+        if (metric === 'reps' && !Number.isInteger(n)) return { error: 'Reps are whole numbers.' };
+        vals.push(metric === 'time' ? Math.round(n) : roundNum(n));
+      }
+      if (!vals.length) return { error: 'Enter at least one round.' };
+      const total = roundNum(vals.reduce((a, b) => a + b, 0));
+      const value = { rounds: vals, total };
+      if (scoring.unit) value.unit = LOAD_TO_LB[v.unit] || DIST_TO_M[v.unit] ? v.unit : scoring.unit;
+      const sort = metric === 'load' ? Math.max(...vals) : total;
+      return { value, sort_value: metric === 'time' && scoring.rounds && vals.length < scoring.rounds ? SCORE_CAP_PENALTY - vals.length : sort };
+    }
     case 'reps': {
       if (!whole(v.reps) || num(v.reps) === 0) return { error: 'Enter your reps as a whole number.' };
       return { value: { reps: num(v.reps) }, sort_value: num(v.reps) };
@@ -7681,6 +7724,14 @@ function scoreDisplay(scoring, value) {
     case 'reps': return `${v.reps} reps`;
     case 'distance': return `${v.distance} ${v.unit || scoring.unit || 'm'}`;
     case 'calories': return `${v.calories} cal`;
+    case 'each_round': {
+      const m = scoring.round_metric || 'time';
+      const list = Array.isArray(v.rounds) ? v.rounds : [];
+      const one = (x) => (m === 'time' ? fmtClock(x) : String(x));
+      const u = m === 'load' || m === 'distance' ? ` ${v.unit || scoring.unit || ''}`.trimEnd() : m === 'calories' ? ' cal' : m === 'reps' ? ' reps' : '';
+      const total = m === 'load' ? `best ${Math.max(...list, 0)}${u}` : `total ${one(v.total ?? 0)}${u}`;
+      return `${list.map(one).join(', ')} (${total})`;
+    }
     case 'check': return 'Done';
     default: return '';
   }
@@ -7817,7 +7868,7 @@ async function leaderboard(env, user, payload) {
   const levelFilter = payload?.level_id ? String(payload.level_id) : null;
   const rxFilter = payload?.rx === true || payload?.rx === false ? payload.rx : null;
   const gender = payload?.gender ? String(payload.gender).toLowerCase() : null;
-  const lower = section.scoring?.lower_is_better === true || (section.scoring?.lower_is_better === undefined && section.scoring?.type === 'time');
+  const lower = scoringLowerIsBetter(section.scoring);
   const rxOf = (s) => (s.rx === true || s.rx === false ? s.rx : LEGACY_DIVISION[s.division]?.rx ?? null);
   const list = scores
     .filter((s) => !division || s.division === division)

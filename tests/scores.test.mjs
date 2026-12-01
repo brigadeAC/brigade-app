@@ -275,3 +275,29 @@ test('strength: a weight for every set, sets x reps, and Wodify-style lift PRs f
   assert.equal(r3.pr, true);
   assert.equal(r3.pr_kind, 'weight');
 });
+
+test('each round / each set: a score per round, ranked by total (time: lower is better)', async () => {
+  const w = await api.create('Workout', {
+    date: today, class_type_id: null, title: 'Intervals', status: 'published', publish_at: null, coach_notes: '',
+    sections: [
+      { id: 'er', kind: 'metcon', title: 'Every 3:30 x 5', description: 'Score each set for time', scoring: { type: 'each_round', round_metric: 'time', rounds: 5 }, movement_ids: [], benchmark_id: null },
+      { id: 'mr', kind: 'strength', title: 'Max strict pull-ups', description: '3 sets, max reps', scoring: { type: 'each_round', round_metric: 'reps', rounds: 3, rx: false }, movement_ids: [], benchmark_id: null },
+    ],
+  }, admin.token);
+  await addMember('ivy', 'Park');
+  await addMember('jon', 'Lee');
+  const a = await log(m.ivy, w, 'er', { rounds: [67, 66, 73, 70, 75] }, { division: undefined, rx: true });
+  assert.equal(a.success, true, a.error);
+  assert.equal(a.score.display, '1:07, 1:06, 1:13, 1:10, 1:15 (total 5:51)');
+  assert.equal(a.score.sort_value, 351);
+  assert.equal((await log(m.jon, w, 'er', { rounds: [60, 61, 62, 63, 64] }, { division: undefined, rx: true })).success, true);
+  assert.equal((await log(m.hal, w, 'er', { rounds: [50, 50, 50] }, { division: undefined, rx: true })).success, true, 'stopped after 3 rounds');
+  assert.equal((await log(m.gus, w, 'er', { rounds: [] }, { division: undefined, rx: true })).success, false);
+  const board = await api.fn('leaderboard', { workout_id: w.id, section_id: 'er' }, m.ivy.token);
+  assert.deepEqual(board.rows.map((r) => r.name), ['jon L.', 'ivy P.', 'hal R.'], 'fastest total first; unfinished rounds rank last');
+  const reps = await log(m.ivy, w, 'mr', { rounds: [12, 9, 8] }, { division: undefined });
+  assert.equal(reps.success, true, reps.error);
+  assert.equal(reps.score.display, '12, 9, 8 (total 29 reps)');
+  assert.equal(reps.score.rx, null, 'no Rx question when the coach turned it off');
+  assert.equal((await log(m.ivy, w, 'mr', { rounds: [12.5] }, { division: undefined })).success, false, 'whole reps only');
+});

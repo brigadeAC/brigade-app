@@ -15,7 +15,7 @@ import { toast } from "sonner";
 import { todayKey, addDays, fromKey } from "@/lib/programs";
 import { errorMessage } from "@/components/classes/coach/api";
 import {
-  SECTION_KINDS, SCORING_TYPES, UNITS, labelOf, scoringNeedsUnit, scoringHasCap, publishState, fmtPublishDefault,
+  SECTION_KINDS, EDITOR_SCORE_CHOICES, ROUND_METRICS, editorChoiceOf, UNITS, labelOf, scoringNeedsUnit, scoringHasCap, publishState, fmtPublishDefault,
   fetchWorkoutLibrary, fetchWorkouts, saveWorkout, deleteWorkout, copyWorkouts,
 } from "@/lib/workouts";
 import { asksRx, usesVersions } from "@/lib/scores";
@@ -127,8 +127,8 @@ function SectionCard({ section, index, count, lib, onChange, onMove, onRemove })
       <div className="grid grid-cols-2 gap-2">
         <div className="space-y-1.5 col-span-2 sm:col-span-1">
           <Label className="text-xs">Score</Label>
-          <select className={selectCls} value={section.scoring?.type || "none"} onChange={(e) => setScoring("type", e.target.value)}>
-            {SCORING_TYPES.map((t) => <option key={t.value} value={t.value}>{t.label}</option>)}
+          <select className={selectCls} value={editorChoiceOf(section.scoring?.type)} onChange={(e) => setScoring("type", e.target.value === "amrap" ? "rounds_reps" : e.target.value)}>
+            {EDITOR_SCORE_CHOICES.map((t) => <option key={t.value} value={t.value}>{t.label}</option>)}
           </select>
         </div>
         {scoringHasCap(section.scoring?.type) && (
@@ -145,6 +145,29 @@ function SectionCard({ section, index, count, lib, onChange, onMove, onRemove })
               {UNITS.map((u) => <option key={u} value={u}>{u}</option>)}
             </select>
           </div>
+        )}
+        {editorChoiceOf(section.scoring?.type) === "amrap" && (
+          <div className="space-y-1.5">
+            <Label className="text-xs">Count</Label>
+            <select className={selectCls} value={section.scoring?.type} onChange={(e) => setScoring("type", e.target.value)}>
+              <option value="rounds_reps">Rounds + reps</option>
+              <option value="reps">Total reps</option>
+            </select>
+          </div>
+        )}
+        {section.scoring?.type === "each_round" && (
+          <>
+            <div className="space-y-1.5">
+              <Label className="text-xs">Each round is scored in</Label>
+              <select className={selectCls} value={section.scoring?.round_metric || "time"} onChange={(e) => setScoring("round_metric", e.target.value)}>
+                {ROUND_METRICS.map((m) => <option key={m.value} value={m.value}>{m.label}</option>)}
+              </select>
+            </div>
+            <div className="space-y-1.5">
+              <Label className="text-xs">Rounds / sets</Label>
+              <Input type="number" min="1" max="50" inputMode="numeric" value={section.scoring?.rounds || ""} placeholder="e.g. 5" onChange={(e) => setScoring("rounds", Number(e.target.value) || undefined)} />
+            </div>
+          </>
         )}
         {section.scoring?.type === "load" && (
           <>

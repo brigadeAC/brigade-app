@@ -15,6 +15,7 @@ export const SCORING_TYPES = [
   { value: "reps", label: "Reps" },
   { value: "distance", label: "Distance" },
   { value: "calories", label: "Calories" },
+  { value: "each_round", label: "Each round / each set" },
   { value: "check", label: "Done / not done" },
   { value: "none", label: "No score" },
 ];
@@ -34,6 +35,22 @@ export const BENCHMARK_KINDS = [
 ];
 export const labelOf = (list, value) => list.find((x) => x.value === value)?.label || value || "";
 
+// The editor's score choices: AMRAP is one choice (counted as rounds + reps, or total reps).
+export const EDITOR_SCORE_CHOICES = [
+  { value: "time", label: "For time" },
+  { value: "amrap", label: "AMRAP / reps" },
+  { value: "each_round", label: "Each round / each set" },
+  { value: "load", label: "Weight" },
+  { value: "distance", label: "Distance" },
+  { value: "calories", label: "Calories" },
+  { value: "check", label: "Done / not done" },
+  { value: "none", label: "No score" },
+];
+export const editorChoiceOf = (type) => (type === "rounds_reps" || type === "reps" ? "amrap" : type || "none");
+export const ROUND_METRICS = [
+  { value: "time", label: "Time" }, { value: "reps", label: "Reps" }, { value: "load", label: "Weight" },
+  { value: "calories", label: "Calories" }, { value: "distance", label: "Distance" },
+];
 export const scoringNeedsUnit = (type) => ["load", "distance"].includes(type);
 export const scoringHasCap = (type) => ["time", "rounds_reps", "reps", "calories", "distance"].includes(type);
 

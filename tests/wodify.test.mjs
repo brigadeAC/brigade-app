@@ -43,6 +43,7 @@ const workouts = {
     id: 503, name: 'CrossFit - Day 3', date: d3, program_id: 10847, internal_publish_date: d2, internal_publish_time: '12:00:00',
     notes: '', updated: { updated_on_datetime: '2026-11-25T00:00:00Z' },
     workout_components: [{ id: 7, order: 1, name: 'Row', description: '2k row', result_type: 'Time' },
+      { id: 72, order: 3, name: 'Intervals', description: '<p>EVERY 3:30 (5 SETS)<br>60 Double Unders<br>(Score Each Set for Time)</p>', result_type: 'Each Round', each_round_type: '', scaling_id: 2 },
       { id: 71, order: 2, name: 'Bacon and Eggs', component: 'Bacon and Eggs', component_id: 5555, component_type: 'Metcon', result_type: 'Time', scaling_id: 2, description: 'For time again' }],
   },
   601: {
@@ -166,6 +167,11 @@ test('wodify: parts link to lifts and benchmarks so history follows the movement
   assert.equal(w2.sections.find((x) => x.title === 'Bacon and Eggs').benchmark_id, bacon.id, 'the earlier day is linked too');
   assert.equal(w3.sections.find((x) => x.title === 'Row').benchmark_id, null);
   assert.deepEqual(w1.sections.find((x) => x.title === 'Thrusters').movement_ids, [], 'a lift inside the workout is not lift history');
+  const iv = w3.sections.find((x) => x.title === 'Intervals');
+  assert.equal(iv.scoring.type, 'each_round');
+  assert.equal(iv.scoring.round_metric, 'time', 'Score each set for time');
+  assert.equal(iv.scoring.rounds, 5);
+  assert.equal(iv.kind, 'metcon');
   assert.equal(lib.movements.filter((x) => (x.wodify_component_ids || []).includes(333)).length, 0);
 });
 

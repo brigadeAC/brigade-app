@@ -31,7 +31,7 @@ export const RX_CHOICES = [
   { id: true, label: "Rx", hint: "As written" },
   { id: false, label: "Modified", hint: "Changed something" },
 ];
-const RX_DEFAULT_TYPES = ["time", "rounds_reps", "reps", "calories", "distance"];
+const RX_DEFAULT_TYPES = ["time", "rounds_reps", "reps", "calories", "distance", "each_round"];
 // Workout-style scores ask Rx; lifts and checkmarks don't unless the coach turns it on.
 export const asksRx = (section) => section?.scoring?.rx === true || (section?.scoring?.rx !== false && RX_DEFAULT_TYPES.includes(section?.scoring?.type));
 // Parts that come in versions (usually the workout/metcon, not the warm-up or strength).
@@ -43,7 +43,7 @@ export const savedLevel = () => { try { return localStorage.getItem(LEVEL_KEY) |
 export const saveLevel = (id) => { try { if (id) localStorage.setItem(LEVEL_KEY, id); } catch { /* private mode */ } };
 export const pickLevel = (levels, preferred) => (levels?.length ? (levels.find((l) => l.id === preferred) || levels.find((l) => l.id === savedLevel()) || null)?.id || null : null);
 
-export const SCORED_TYPES = ["time", "rounds_reps", "load", "reps", "distance", "calories", "check"];
+export const SCORED_TYPES = ["time", "rounds_reps", "load", "reps", "distance", "calories", "each_round", "check"];
 export const isScored = (section) => SCORED_TYPES.includes(section?.scoring?.type);
 export const scoredSections = (workout) => (Array.isArray(workout?.sections) ? workout.sections : []).filter(isScored);
 // The board to open first: the first scored metcon, else the first scored part.
@@ -59,6 +59,7 @@ export const SCORING_HINT = {
   reps: "Reps",
   distance: "Distance",
   calories: "Calories",
+  each_round: "Each round",
   check: "Done or not",
 };
 

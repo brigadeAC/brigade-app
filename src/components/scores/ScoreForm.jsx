@@ -41,6 +41,9 @@ function initial(scoring, score, levels, levelHint) {
       : Array.from({ length: Math.min(scoring?.sets || 3, 30) }, () => ({ reps: scoring?.reps ? String(scoring.reps) : "", load: "" })),
     unit: v.unit || scoring?.unit || (scoring?.type === "load" ? "lb" : scoring?.type === "distance" ? "m" : ""),
     distance: v.distance ?? "",
+    roundVals: Array.isArray(v.rounds)
+      ? v.rounds.map((x) => (scoring?.round_metric === "time" || !scoring?.round_metric ? formatClock(x) : String(x)))
+      : Array.from({ length: Math.min(scoring?.rounds || 5, 50) }, () => ""),
     calories: v.calories ?? "",
     level_id: score?.level_id || pickLevel(levels, levelHint),
     rx: score?.rx === true ? true : score?.rx === false ? false : score?.division ? score.division !== "scaled" : false,
@@ -77,6 +80,18 @@ export default function ScoreForm({ section, score, busy, onSave, onCancel, leve
       case "reps": return { reps: f.reps === "" ? null : Number(f.reps) };
       case "distance": return { distance: f.distance === "" ? null : Number(f.distance), unit: f.unit };
       case "calories": return { calories: f.calories === "" ? null : Number(f.calories) };
+      case "each_round": {
+        const isTime = (scoring.round_metric || "time") === "time";
+        const vals = [];
+        for (const x of f.roundVals) {
+          if (x === "") continue;
+          const n = isTime ? parseClock(x) : Number(x);
+          if (n === null || !Number.isFinite(n)) return { error: isTime ? "Enter each round like 1:05." : "Enter a number for each round." };
+          vals.push(n);
+        }
+        if (!vals.length) return { error: "Enter at least one round." };
+        return { rounds: vals, ...(scoring.unit ? { unit: f.unit || scoring.unit } : {}) };
+      }
       case "check": return { done: true };
       default: return { error: "This part is not scored." };
     }
@@ -152,6 +167,25 @@ export default function ScoreForm({ section, score, busy, onSave, onCancel, leve
         </div>
       )}
       {scoring.type === "reps" && <Field label="Reps">{num("reps", "e.g. 50")}</Field>}
+      {scoring.type === "each_round" && (
+        <div className="space-y-2">
+          <p className="text-xs text-muted-foreground">
+            Your {({ time: "time", reps: "reps", load: `weight (${f.unit || scoring.unit || "lb"})`, calories: "calories", distance: `distance (${f.unit || scoring.unit || "m"})` })[scoring.round_metric || "time"]} for each round{scoring.rounds ? ` (${scoring.rounds} rounds)` : ""}.
+          </p>
+          <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+            {f.roundVals.map((x, i) => (
+              <Field key={i} label={`Round ${i + 1}`}>
+                <Input inputMode={(scoring.round_metric || "time") === "time" ? "numeric" : "decimal"} value={x} placeholder={(scoring.round_metric || "time") === "time" ? "1:05" : ""}
+                  onChange={(e) => setF((p) => ({ ...p, roundVals: p.roundVals.map((y, j) => (j === i ? e.target.value : y)) }))} />
+              </Field>
+            ))}
+          </div>
+          <div className="flex gap-2">
+            <Button type="button" variant="outline" size="sm" disabled={f.roundVals.length >= 50} onClick={() => setF((p) => ({ ...p, roundVals: [...p.roundVals, ""] }))}>Add a round</Button>
+            <Button type="button" variant="ghost" size="sm" disabled={f.roundVals.length <= 1} onClick={() => setF((p) => ({ ...p, roundVals: p.roundVals.slice(0, -1) }))}>Remove last</Button>
+          </div>
+        </div>
+      )}
       {scoring.type === "distance" && <Field label={`Distance (${f.unit || "m"})`}>{num("distance", "e.g. 2000", "0.01")}</Field>}
       {scoring.type === "calories" && <Field label="Calories">{num("calories", "e.g. 40")}</Field>}
       {scoring.type === "check" && <p className="text-sm text-muted-foreground">Mark this part as done.</p>}
