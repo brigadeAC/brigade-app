@@ -983,6 +983,7 @@ function normalizeSections(list) {
       benchmark_id: typeof s?.benchmark_id === 'string' && s.benchmark_id ? s.benchmark_id : null,
       ...(normalizeVersions(s?.versions) ? { versions: normalizeVersions(s.versions) } : {}),
       ...(s?.use_versions === true ? { use_versions: true } : {}),
+      ...(Number(s?.wodify_component_id) > 0 ? { wodify_component_id: Number(s.wodify_component_id) } : {}),
     };
   });
 }
@@ -993,9 +994,10 @@ function normalizeSections(list) {
 // them. A score records which version (level_id) and whether it was done as
 // written (rx: true = Rx, false = Modified). Stored in app_state.
 const DEFAULT_WORKOUT_LEVELS = [
-  { id: 'freedom', name: 'Freedom', note: 'Advanced' },
-  { id: 'independence', name: 'Independence', note: 'Intermediate' },
-  { id: 'liberty', name: 'Liberty', note: 'Beginner' },
+  { id: 'freedom', name: 'Freedom', note: 'Advanced', aliases: ['Perform (RX+)', 'RX+'] },
+  { id: 'independence', name: 'Independence', note: 'Intermediate', aliases: ['Perform (RX)', 'Perform'] },
+  { id: 'build', name: 'Build', note: 'Written by Brigade each week', aliases: ['Build/Scaled'] },
+  { id: 'liberty', name: 'Liberty', note: 'Beginner', aliases: [] },
 ];
 async function workoutLevelConfig(env) {
   const row = await getState(env, 'workout_levels');
@@ -5629,8 +5631,11 @@ function wodifyToWorkout(w, levels = []) {
     const versions = wodifySplitVersions(description, levels);
     sections.push({
       ...(versions ? { versions, use_versions: true } : {}),
+      ...(Number(c.component_id) > 0 ? { wodify_component_id: Number(c.component_id) } : {}),
+      _link: { name: c.component || c.name || '', type: c.component_type || '', result: c.result_type || '', benchmark: !!c.is_benchmark, header },
       id: `w${c.id}`,
-      kind: wodifyKind(title, header, scoring, c.component_type),
+      // A lift inside the Workout section belongs to the workout, not the strength part.
+      kind: ((k) => (k === 'strength' && /\b(wod|workout|metcon|conditioning)\b/i.test(header) ? 'metcon' : k))(wodifyKind(title, header, scoring, c.component_type)),
       title,
       description,
       scoring: { ...scoring, rx: !c.scaling_id || /none/i.test(c.scaling || '') ? false : RX_DEFAULT_TYPES.has(scoring.type) ? undefined : false },
@@ -5648,6 +5653,88 @@ function wodifyToWorkout(w, levels = []) {
     status: 'published',
     publish_at: new Date(easternToUTC(publishDate, publishTime)).toISOString(),
   };
+}
+
+// Link imported parts to the app's library so history and PRs follow the
+// movement, not the day: lifts and gymnastics -> Movement (one per name, so a
+// lift Wodify keeps under several ids shares one history); benchmarks (Fran,
+// a monthly challenge) -> Benchmark by name; a custom Wodify workout becomes a
+// Benchmark the second time it is programmed. Daily one-off parts stay unlinked.
+const libKey = (n) => String(n || '').toLowerCase().replace(/[“”"'’]/g, '').replace(/[^a-z0-9+]+/g, ' ').trim();
+async function wodifyLink(env, sections, workoutId, user, cache) {
+  if (!cache.lib) {
+    await ensureWorkoutLibrary(env);
+    cache.lib = { movements: await selectEntities(env, 'Movement'), benchmarks: await selectEntities(env, 'Benchmark') };
+  }
+  const { movements, benchmarks } = cache.lib;
+  const who = user?.email || 'wodify-sync';
+  const findMovement = (name, cid) => movements.find((m) => (m.wodify_component_ids || []).includes(cid))
+    || movements.find((m) => [m.name, ...(m.aliases || [])].some((n) => libKey(n) === libKey(name)));
+  const findBenchmark = (name, cid) => benchmarks.find((b) => (b.wodify_component_ids || []).includes(cid))
+    || benchmarks.find((b) => libKey(b.name) === libKey(name));
+  const remember = async (list, type, row, cid) => {
+    if (!cid || (row.wodify_component_ids || []).includes(cid)) return row;
+    const next = await patchEntity(env, row, { wodify_component_ids: [...(row.wodify_component_ids || []), cid] });
+    list.splice(list.indexOf(row), 1, next);
+    return next;
+  };
+  for (const sec of sections) {
+    const link = sec._link || {};
+    delete sec._link;
+    const cid = sec.wodify_component_id || null;
+    const scored = sec.scoring?.type && sec.scoring.type !== 'none';
+    if (!cid || !scored || !link.name) continue;
+    const type = String(link.type).toLowerCase();
+    if (type.startsWith('weightlifting') || type === 'gymnastics') {
+      // Only the strength part feeds lift history; a lift inside the workout (metcon) does not.
+      const inWorkout = /\b(wod|workout|metcon|conditioning)\b/i.test(link.header || '') || sec.kind === 'metcon' || sec.kind === 'warmup';
+      if (inWorkout) continue;
+      const category = type === 'gymnastics' ? 'gymnastics' : 'weightlifting';
+      let m = findMovement(link.name, cid);
+      if (!m) {
+        m = await insertEntity(env, 'Movement', {
+          name: String(link.name).trim().slice(0, 120), category, is_lift: category === 'weightlifting' && sec.scoring.type === 'load',
+          aliases: [], source: 'wodify', wodify_component_ids: [cid],
+        }, who);
+        movements.push(m);
+      } else m = await remember(movements, 'Movement', m, cid);
+      sec.movement_ids = [m.id, ...(sec.movement_ids || []).filter((x) => x !== m.id)];
+      if (category === 'weightlifting' && sec.kind !== 'accessory') sec.kind = 'strength';
+      continue;
+    }
+    if (sec.scoring.type === 'check') continue; // nothing to compare
+    let b = findBenchmark(link.name, cid);
+    if (!b && !link.benchmark) {
+      // A custom workout programmed before on another day becomes a benchmark now.
+      const again = await env.DB.prepare(
+        `SELECT e.id FROM entities e, json_each(e.data, '$.sections') s
+         WHERE e.entity_type='Workout' AND e.id <> ? AND json_extract(s.value, '$.wodify_component_id') = ? LIMIT 1`
+      ).bind(workoutId || '', cid).first();
+      if (!again) continue;
+    }
+    if (!b) {
+      b = await insertEntity(env, 'Benchmark', {
+        name: String(link.name).trim().slice(0, 120), kind: 'other', description: sec.description.slice(0, 2000),
+        scoring: normalizeScoring(sec.scoring), source: 'wodify', wodify_component_ids: [cid],
+      }, who);
+      benchmarks.push(b);
+    } else b = await remember(benchmarks, 'Benchmark', b, cid);
+    sec.benchmark_id = b.id;
+  }
+  // Earlier days with this same custom workout get the benchmark link too.
+  for (const sec of sections) {
+    if (!sec.benchmark_id || !sec.wodify_component_id) continue;
+    const { results } = await env.DB.prepare(
+      `SELECT DISTINCT e.id FROM entities e, json_each(e.data, '$.sections') s
+       WHERE e.entity_type='Workout' AND e.id <> ? AND json_extract(s.value, '$.wodify_component_id') = ? AND json_extract(s.value, '$.benchmark_id') IS NULL`
+    ).bind(workoutId || '', sec.wodify_component_id).all();
+    for (const r of results) {
+      const w = await getEntityById(env, 'Workout', r.id);
+      if (!w) continue;
+      await patchEntity(env, w, { sections: w.sections.map((x) => (x.wodify_component_id === sec.wodify_component_id && !x.benchmark_id ? { ...x, benchmark_id: sec.benchmark_id } : x)) });
+    }
+  }
+  return sections;
 }
 
 // The class type a Wodify program's workouts are filed under.
@@ -5677,8 +5764,10 @@ async function wodifySaveWorkout(env, detail, program, user, cache) {
     `json_extract(data,'$.date') = ? AND COALESCE(json_extract(data,'$.class_type_id'),'') = ?`, [detail.date, type.id]))[0];
   if (slot && !slot.wodify_id) return 'kept';
   if (slot && slot.wodify_updated === updated && slot.date === detail.date) return 'unchanged';
+  const built = wodifyToWorkout(detail, (await workoutLevelConfig(env)).levels);
+  await wodifyLink(env, built.sections, slot?.id || null, user, cache);
   const data = {
-    date: detail.date, class_type_id: type.id, ...wodifyToWorkout(detail, (await workoutLevelConfig(env)).levels),
+    date: detail.date, class_type_id: type.id, ...built,
     source: 'wodify', wodify_id: detail.id, wodify_program_id: program.id, wodify_updated: updated,
     wodify_copied_from: detail.copied_from_workout || null,
   };
