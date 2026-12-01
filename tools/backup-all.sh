@@ -4,7 +4,7 @@
 #   2. uploaded files (photos, PDFs, chat media) from the R2 bucket
 #   3. local-only content folders that are kept out of the public repo
 #   4. a second copy of all of it in a separate R2 bucket, so losing this Mac loses nothing
-# Usage: tools/backup-all.sh            (runs nightly from launchd; see tools/install-nightly-backup.sh)
+# Usage: tools/backup-all.sh [--full]   (--full re-copies every file to the second bucket; runs nightly from launchd; see tools/install-nightly-backup.sh)
 # Folder: $BRIGADE_BACKUP_DIR or ~/Brigade Backups. Contains member data: keep it private, never commit it.
 set -euo pipefail
 export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
@@ -59,13 +59,20 @@ fi
 W r2 bucket create "$COPY_BUCKET" >/dev/null 2>&1 || true
 W r2 object put "$COPY_BUCKET/db/$(basename "$DB")" --remote --file "$DB" >/dev/null 2>&1 || fail "copy database to $COPY_BUCKET"
 [ -n "$CONTENT" ] && { W r2 object put "$COPY_BUCKET/content/$(basename "$CONTENT")" --remote --file "$CONTENT" >/dev/null 2>&1 || fail "copy content to $COPY_BUCKET"; }
-while read -r key; do
-  [ -n "$key" ] || continue
-  W r2 object put "$COPY_BUCKET/files/$key" --remote --file "$DEST/files/$key" >/dev/null 2>&1 || fail "copy $key to $COPY_BUCKET"
-done < "$NEWLIST"
+# Every local file not yet recorded as copied goes up (so a new bucket or a new machine catches up).
+# On the 1st of the month, or with --full, everything is copied again to repair anything removed there.
+COPIED="$DEST/.copied-$COPY_BUCKET.txt"; touch "$COPIED"
+if [ "${1:-}" = "--full" ] || [ "$(date +%d)" = "01" ]; then : > "$COPIED"; fi
+UPLOADED=0
+while read -r f; do
+  key="${f#"$DEST/files/"}"
+  grep -qxF "$key" "$COPIED" && continue
+  W r2 object put "$COPY_BUCKET/files/$key" --remote --file "$f" >/dev/null 2>&1 || fail "copy $key to $COPY_BUCKET"
+  echo "$key" >> "$COPIED"; UPLOADED=$((UPLOADED + 1))
+done < <(find "$DEST/files" -type f)
 rm -f "$NEWLIST"
 
-SUMMARY="{\"ok\":true,\"at\":\"$(date -u +%FT%TZ)\",\"database\":\"$(basename "$DB")\",\"files\":$TOTAL,\"new_files\":$NEW,\"missing_files\":$MISSING,\"content\":\"$(basename "${CONTENT:-none}")\",\"copy_bucket\":\"$COPY_BUCKET\"}"
+SUMMARY="{\"ok\":true,\"at\":\"$(date -u +%FT%TZ)\",\"database\":\"$(basename "$DB")\",\"files\":$TOTAL,\"new_files\":$NEW,\"missing_files\":$MISSING,\"copied_files\":$UPLOADED,\"content\":\"$(basename "${CONTENT:-none}")\",\"copy_bucket\":\"$COPY_BUCKET\"}"
 echo "$SUMMARY" > "$DEST/last-run.json"
 W r2 object put "$COPY_BUCKET/last-run.json" --remote --file "$DEST/last-run.json" >/dev/null 2>&1 || true
 echo "Backup done: $SUMMARY"

@@ -21,3 +21,12 @@ test('health: down until the database has accounts, then up, and never shows pri
   assert.equal(body.ok, true);
   assert.deepEqual(Object.keys(body).sort(), ['configured', 'db', 'has_accounts', 'ok', 'time']);
 });
+
+test('without AUTH_SECRET nobody can get or use a sign-in token', async () => {
+  const bare = await startServer(undefined, { vars: { AUTH_SECRET: '' } });
+  try {
+    const r = await client(bare.base).call('POST', 'auth/register', { email: ADMIN.email, password: ADMIN.password, full_name: 'Ada Admin' });
+    assert.equal(r.status, 500);
+    assert.match(JSON.stringify(r.data), /AUTH_SECRET/);
+  } finally { bare.stop(); }
+});

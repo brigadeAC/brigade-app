@@ -133,10 +133,16 @@ function resolveRole(env, email, storedRole) {
   return storedRole; // no allowlist configured — fall back to stored role
 }
 
+// No fallback: without the real secret anyone could sign a sign-in token. Local dev sets it in .dev.vars.
+function authSecret(env) {
+  if (!env.AUTH_SECRET) throw new Error('AUTH_SECRET is not set.');
+  return env.AUTH_SECRET;
+}
+
 async function currentUser(request, env) {
   const token = bearer(request);
   if (!token) return null;
-  const payload = await verifyToken(token, env.AUTH_SECRET || 'dev-insecure-secret');
+  const payload = await verifyToken(token, authSecret(env));
   if (!payload) return null;
   const row = await env.DB.prepare('SELECT * FROM users WHERE id = ?').bind(payload.sub).first();
   const u = userRow(row);
@@ -475,6 +481,8 @@ async function ownershipClause(env, user) {
 // trainer and start reading that trainer's resources, or drop rows into
 // another client's history. Returns an error message, or null if allowed.
 // Mutates `fields` for Client creates to pin the record to the caller.
+const MEMBER_NOTIFICATION_FIELDS = new Set(['read', 'read_at', 'read_date']);
+const MEMBER_SIGN_FIELDS = new Set(['status', 'signed_date', 'signature_data', 'document_url', 'file_url']);
 async function memberWriteViolation(env, user, type, fields, existing = null) {
   if (!user || user.role === 'admin') return null;
   if (user.user_type !== 'client' && user.user_type !== 'independent') return null;
@@ -511,6 +519,23 @@ async function memberWriteViolation(env, user, type, fields, existing = null) {
     }
   }
 
+  // Records can't be pointed at another login.
+  for (const k of ['user_id', 'client_user_id']) {
+    if (type !== 'Client' && k in fields && fields[k] && fields[k] !== user.id && fields[k] !== existing?.[k]) {
+      return 'You can only save records to your own account.';
+    }
+  }
+  // Notifications come from the gym. Members can only mark their own as read.
+  if (type === 'Notification') {
+    if (!existing) return 'Notifications are sent by the gym.';
+    if (Object.keys(fields).some((k) => !MEMBER_NOTIFICATION_FIELDS.has(k))) return 'You can only mark notifications as read.';
+  }
+  // Documents: members fill in their own forms and sign what the gym sent them, nothing more.
+  if (type === 'Contract' && existing) {
+    if (existing.status === 'signed') return 'This document is already signed.';
+    if (Object.keys(fields).some((k) => !MEMBER_SIGN_FIELDS.has(k))) return 'You can only sign this document.';
+    if ('status' in fields && fields.status !== 'signed') return 'You can only sign this document.';
+  }
   if (type === 'WorkoutScore') return "Log scores from Today's Workout."; // Phase 3 MEMBER
   if (STAFF_WRITE_TYPES.has(type)) return 'Only coaches can change program enrollments.';
   if (MEMBER_PROGRAM_RECORD_TYPES.has(type) && 'enrollment_id' in fields && fields.enrollment_id
@@ -1984,12 +2009,16 @@ const clientMatchSql = (who) => {
   return { sql: `(${ors.join(' OR ')})`, binds };
 };
 
+// Only a waiver the gym issued counts: forms a member makes themselves (PAR-Q, medical release)
+// are kept but never satisfy the waiver rule.
 async function waiverStatus(env, who) {
   const ids = [...who.clientIds, ...(who.loginId ? [who.loginId] : [])];
   const row = await env.DB.prepare(
     `SELECT id FROM entities WHERE entity_type='Contract' AND json_extract(data,'$.status') = 'signed'
      AND (json_extract(data,'$.client_id') IN (${inList(ids)}) OR json_extract(data,'$.client_user_id') = ?)
      AND (json_extract(data,'$.type') = 'waiver' OR lower(COALESCE(json_extract(data,'$.title'),'')) LIKE '%waiver%')
+     AND NOT EXISTS (SELECT 1 FROM users u WHERE (u.email = entities.created_by OR u.id = entities.created_by)
+       AND u.user_type IN ('client','independent') AND COALESCE(u.role,'user') <> 'admin')
      ORDER BY created_date DESC LIMIT 1`
   ).bind(...ids, who.loginId || '').first();
   return { signed: !!row, contract_id: row?.id || null };
@@ -3568,6 +3597,22 @@ async function salesRateLimited(env, request, bucket, max) {
   }
   return Number(row?.value || 0) > max;
 }
+// Per-person limit over a 10-minute window (counts kept in app_state, old ones cleaned up).
+async function userRateLimited(env, bucket, who, max) {
+  const windowId = Math.floor(Date.now() / 600000);
+  const row = await env.DB.prepare(
+    `INSERT INTO app_state (key, value, updated_date) VALUES (?1,'1',?2)
+     ON CONFLICT(key) DO UPDATE SET value = CAST(app_state.value AS INTEGER) + 1, updated_date = ?2 RETURNING value`
+  ).bind(`rl_user_${bucket}_${who}_${windowId}`, nowISO()).first();
+  if (Math.random() < 0.05) {
+    await env.DB.prepare(`DELETE FROM app_state WHERE key LIKE 'rl_user_%' AND updated_date < ?`)
+      .bind(new Date(Date.now() - 3600000).toISOString()).run();
+  }
+  return Number(row?.value || 0) > max;
+}
+const LLM_PROMPT_MAX = 40000;
+const LLM_SCHEMA_MAX = 20000;
+const UPLOAD_TYPES = /^(image\/|video\/|audio\/|application\/pdf$|text\/plain$|text\/csv$|application\/rtf$|application\/msword$|application\/vnd\.openxmlformats-officedocument\.|application\/vnd\.oasis\.opendocument\.text$)/;
 const SALES_RATE_LIMITED = { success: false, error: 'Too many tries. Please wait a few minutes and try again.', code: 'rate_limited' };
 
 function salesPublicPlan(p, gym) {
@@ -4647,7 +4692,7 @@ async function runScheduleReminders(env, nowMs = Date.now()) {
 /* ---- calendar feed ---- */
 const SCHED_FEED_ID_LEN = 32;
 async function schedFeedMac(env, feedId) {
-  const key = await hmacKey(env.AUTH_SECRET || 'dev-insecure-secret');
+  const key = await hmacKey(authSecret(env));
   const sig = await crypto.subtle.sign('HMAC', key, enc.encode(`calfeed:${feedId}`));
   return b64uEncode(sig).slice(0, 32);
 }
@@ -5015,7 +5060,7 @@ async function chatAccess(env, user, conv, members) {
 }
 
 async function chatSign(env, key, exp) {
-  const k = await hmacKey(env.AUTH_SECRET || 'dev-insecure-secret');
+  const k = await hmacKey(authSecret(env));
   return b64url(await crypto.subtle.sign('HMAC', k, enc.encode(`chat:${key}:${exp}`)));
 }
 async function chatMediaUrl(env, origin, key) {
@@ -6071,10 +6116,16 @@ async function runFunction(name, payload, ctx) {
       };
     }
 
+    // Public contact form: only the named fields, length-capped, and a few per visitor every 10 minutes.
     case 'submitContact': {
+      const cut = (v, n) => String(v ?? '').trim().slice(0, n);
+      const msg = { name: cut(payload?.name, 120), email: cut(payload?.email, 200), subject: cut(payload?.subject, 200), message: cut(payload?.message, 5000) };
+      if (!msg.message || !msg.email) return { success: false, error: 'Add your email and a message.' };
+      if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(msg.email)) return { success: false, error: 'Check your email address.' };
+      if (await salesRateLimited(env, ctx.request, 'contact', 5)) return { success: true }; // quietly drop floods
       await env.DB.prepare(
         'INSERT INTO entities (id, entity_type, data, created_by, created_date, updated_date) VALUES (?,?,?,?,?,?)'
-      ).bind(uid(), 'ContactMessage', JSON.stringify(payload || {}), user?.id || null, nowISO(), nowISO()).run();
+      ).bind(uid(), 'ContactMessage', JSON.stringify(msg), user?.id || null, nowISO(), nowISO()).run();
       return { success: true };
     }
 
@@ -8949,22 +9000,32 @@ async function handleGymWebhook(request, env) {
 // Provider order: Anthropic (if LLM_API_KEY set, best quality) → Cloudflare
 // Workers AI (env.AI binding, no key needed, free tier) → stub message.
 // Load an image URL (or data: URL) into bytes + base64 for vision models.
-async function loadImage(url) {
+const LLM_IMAGE_MAX = 8 * 1048576;
+// Images for the AI come only from an inline photo or a file uploaded to this app (read straight from
+// storage). Never fetches an outside address.
+async function loadImage(url, env) {
   try {
     let bytes;
     let mediaType = 'image/jpeg';
+    url = String(url || '');
     if (url.startsWith('data:')) {
       const m = url.match(/^data:([^;]+);base64,(.*)$/);
-      if (!m) return null;
+      if (!m || m[2].length > LLM_IMAGE_MAX * 1.37) return null;
       mediaType = m[1];
       const bin = atob(m[2]);
       bytes = Uint8Array.from(bin, (c) => c.charCodeAt(0));
     } else {
-      const r = await fetch(url);
-      if (!r.ok) return null;
-      mediaType = r.headers.get('content-type') || 'image/jpeg';
-      bytes = new Uint8Array(await r.arrayBuffer());
+      const pub = env?.PUBLIC_R2_URL ? env.PUBLIC_R2_URL.replace(/\/$/, '') + '/' : null;
+      let key = null;
+      if (pub && url.startsWith(pub)) key = url.slice(pub.length);
+      else { try { const u = new URL(url); const m = u.pathname.match(/^\/api\/files\/(uploads\/.+)$/); if (m) key = decodeURIComponent(m[1]); } catch { key = null; } }
+      if (!key || !key.startsWith('uploads/') || key.includes('..') || !env?.FILES) return null;
+      const obj = await env.FILES.get(key);
+      if (!obj || obj.size > LLM_IMAGE_MAX) return null;
+      mediaType = obj.httpMetadata?.contentType || 'image/jpeg';
+      bytes = new Uint8Array(await obj.arrayBuffer());
     }
+    if (!mediaType.startsWith('image/')) return null;
     let bin = '';
     for (const b of bytes) bin += String.fromCharCode(b);
     return { bytes, base64: btoa(bin), mediaType };
@@ -9209,7 +9270,7 @@ async function invokeLLM(payload, env) {
 
   /* ---- Vision path: an image was supplied (meal scanner, form check) ---- */
   if (imageUrl) {
-    const img = await loadImage(imageUrl);
+    const img = await loadImage(imageUrl, env);
     if (!img) return schema ? {} : { __stub: true, message: 'Could not read the image.' };
 
     // Primary: Claude reads the image and answers in one call.
@@ -9722,7 +9783,7 @@ export async function onRequest(context) {
     });
   }
 
-  if (!env.AUTH_SECRET && !/^(localhost|127\.0\.0\.1)$/.test(url.hostname)) return err('Server is missing AUTH_SECRET.', 500);
+  if (!env.AUTH_SECRET) return err('Server is missing AUTH_SECRET.', 500);
 
   try {
     /* ---- auth ---- */
@@ -9774,7 +9835,7 @@ export async function onRequest(context) {
         }
         await audit(env, { actor: email, action: 'account_created', target: 'Account', targetId: id, detail: user_type, request });
         const row = await env.DB.prepare('SELECT * FROM users WHERE id = ?').bind(id).first();
-        const token = await signToken({ sub: id, email }, env.AUTH_SECRET || 'dev-insecure-secret');
+        const token = await signToken({ sub: id, email }, authSecret(env));
         const u = userRow(row);
         u.role = resolveRole(env, u.email, u.role);
         return json({ token, user: u });
@@ -9828,7 +9889,7 @@ export async function onRequest(context) {
         // A reset is how a lost phone or a stranger gets locked out.
         await removePasskeys(env, row.id);
         await audit(env, { actor: link.email, action: 'password_reset', target: 'Account', targetId: row.id, request });
-        const token = await signToken({ sub: row.id, email: row.email }, env.AUTH_SECRET || 'dev-insecure-secret');
+        const token = await signToken({ sub: row.id, email: row.email }, authSecret(env));
         const u = userRow(await env.DB.prepare('SELECT * FROM users WHERE id = ?').bind(row.id).first());
         u.role = resolveRole(env, u.email, u.role);
         return json({ token, user: u });
@@ -9852,7 +9913,7 @@ export async function onRequest(context) {
         if (bad) return err(bad, 400);
         await setPassword(env, user.id, body.password);
         await audit(env, { actor: user.email, action: 'password_changed', target: 'Account', targetId: user.id, request });
-        return json({ success: true, token: await signToken({ sub: row.id, email: row.email }, env.AUTH_SECRET || 'dev-insecure-secret') });
+        return json({ success: true, token: await signToken({ sub: row.id, email: row.email }, authSecret(env)) });
       }
 
       if (action === 'login' && method === 'POST') {
@@ -9880,7 +9941,7 @@ export async function onRequest(context) {
         }
         if (userRow(row).disabled) return err('This account is turned off. Contact the gym.', 403);
         await audit(env, { actor: email, action: 'login', request });
-        const token = await signToken({ sub: row.id, email }, env.AUTH_SECRET || 'dev-insecure-secret');
+        const token = await signToken({ sub: row.id, email }, authSecret(env));
         const u = userRow(row);
         u.role = resolveRole(env, u.email, u.role);
         return json({ token, user: u });
@@ -10017,7 +10078,7 @@ export async function onRequest(context) {
           issue: async (row) => {
             const u = userRow(row);
             u.role = resolveRole(env, u.email, u.role);
-            return { token: await signToken({ sub: row.id, email: row.email }, env.AUTH_SECRET || 'dev-insecure-secret'), user: u };
+            return { token: await signToken({ sub: row.id, email: row.email }, authSecret(env)), user: u };
           },
           notify: (u, name) => insertEntity(env, 'Notification', {
             user_id: u.id, type: 'system', title: 'New sign-in method added', read: false, link: '/Settings?tab=account',
@@ -10192,7 +10253,13 @@ export async function onRequest(context) {
       if (segs[1] === 'upload' && method === 'POST') {
         const form = await request.formData();
         const file = form.get('file');
-        if (!file) return err('No file provided.', 400);
+        if (!file || typeof file === 'string') return err('No file provided.', 400);
+        const ftype = String(file.type || '').toLowerCase().split(';')[0];
+        const extOk = !ftype && /\.(pdf|docx?|odt|rtf|txt|csv|jpe?g|png|heic|mp4|mov)$/i.test(String(file.name || ''));
+        if (!extOk && !UPLOAD_TYPES.test(ftype)) return err('That kind of file can\'t be uploaded. Use a photo, video, PDF or document.', 415);
+        const fmax = ftype.startsWith('video/') ? 100 * 1048576 : 25 * 1048576;
+        if (file.size > fmax) return err(`That file is too big (max ${fmax / 1048576} MB).`, 413);
+        if (await userRateLimited(env, 'upload', user.id, 60)) return err('Too many uploads. Try again in a few minutes.', 429, { code: 'rate_limited' });
         const key = `uploads/${user.id}/${uid()}-${(file.name || 'file').replace(/[^\w.-]/g, '_')}`;
         if (env.FILES) {
           await env.FILES.put(key, file.stream(), { httpMetadata: { contentType: file.type } });
@@ -10207,7 +10274,12 @@ export async function onRequest(context) {
       }
 
       if (segs[1] === 'llm' && method === 'POST') {
-        const body = await request.json();
+        const body = await request.json().catch(() => null);
+        if (!body || typeof body !== 'object') return err('Bad request.', 400);
+        if (String(body.prompt || '').length > LLM_PROMPT_MAX || JSON.stringify(body.response_json_schema || '').length > LLM_SCHEMA_MAX) {
+          return err('That request is too long.', 413);
+        }
+        if (await userRateLimited(env, 'llm', user.id, isStaff(user) ? 120 : 40)) return err('Too many AI requests. Try again in a few minutes.', 429, { code: 'rate_limited' });
         return json(await invokeLLM(body, env));
       }
 

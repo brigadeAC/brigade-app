@@ -42,7 +42,7 @@ export async function startServer(port, { vars = {}, r2 = false } = {}) {
   const base = `http://localhost:${port}`;
   const stop = () => { try { process.kill(-child.pid, 'SIGKILL'); } catch { /* gone */ } rmSync(dir, { recursive: true, force: true, maxRetries: 5 }); };
   for (let i = 0; i < 120; i += 1) {
-    try { if ((await fetch(`${base}/api/auth/me`)).status === 401) return { base, stop }; } catch { /* starting */ }
+    try { if ([200, 503].includes((await fetch(`${base}/api/health`)).status)) return { base, stop }; } catch { /* starting */ }
     await new Promise((r) => setTimeout(r, 500));
   }
   stop();

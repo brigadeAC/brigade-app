@@ -287,6 +287,24 @@ test('waiver: required when on, accepted once signed', async () => {
   const m = await addMember('waiver');
   const s = await makeClass(30);
   assert.equal((await book(m, s)).code, 'waiver_required');
+  // A member can't forge one: forms they make themselves (PAR-Q, medical release) never count as the waiver.
+  await api.create('Contract', { client_id: m.client.id, type: 'waiver', title: 'Liability Waiver', status: 'signed' }, m.token);
+  await api.create('Contract', { client_id: m.client.id, type: 'waiver', title: 'PAR-Q Form', status: 'signed' }, m.token);
+  assert.equal((await book(m, s)).code, 'waiver_required', 'self-made waiver must not count');
+  // The gym sends one; the member signs it, and only signs it.
+  const sent = await api.create('Contract', { client_id: m.client.id, type: 'waiver', title: 'Liability Waiver', status: 'sent' }, coach.token);
+  assert.equal((await api.update('Contract', sent.id, { title: 'Anything', status: 'signed' }, m.token)).status, 403);
+  assert.equal((await api.update('Contract', sent.id, { status: 'void' }, m.token)).status, 403);
+  assert.equal((await api.update('Contract', sent.id, { status: 'signed', signed_date: eastern().date, signature_data: '{"name":"W"}' }, m.token)).status, 200);
+  assert.equal((await api.update('Contract', sent.id, { signature_data: '{"name":"Other"}' }, m.token)).status, 403, 'already signed');
+  assert.equal((await book(m, s)).success, true);
+  await api.update('GymSettings', gs.id, { waiver_required: false }, coach.token);
+});
+test('waiver: a staff-made signed waiver also counts', async () => {
+  const gs = (await api.list('GymSettings', coach.token))[0];
+  await api.update('GymSettings', gs.id, { waiver_required: true }, coach.token);
+  const m = await addMember('waiver2');
+  const s = await makeClass(31);
   await api.create('Contract', { client_id: m.client.id, type: 'waiver', title: 'Liability Waiver', status: 'signed' }, coach.token);
   assert.equal((await book(m, s)).success, true);
   await api.update('GymSettings', gs.id, { waiver_required: false }, coach.token);

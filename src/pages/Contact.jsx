@@ -36,11 +36,12 @@ export default function Contact() {
     e.preventDefault();
     setIsLoading(true);
     try {
-      await base44.functions.invoke('submitContact', formData);
+      const { data } = await base44.functions.invoke('submitContact', formData);
+      if (data && data.success === false) throw new Error(data.error || "Couldn't send that.");
       toast.success("Message sent. We'll get back to you soon.");
       setFormData({ name: "", email: "", subject: "", message: "" });
     } catch (error) {
-      toast.error("Failed to send message. Please try again.");
+      toast.error(error?.message || "Failed to send message. Please try again.");
     } finally {
       setIsLoading(false);
     }
