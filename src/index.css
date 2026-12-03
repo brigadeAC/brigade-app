@@ -380,3 +380,13 @@
 
 /* Smooth in-page anchor scrolling */
 html { scroll-behavior: smooth; }
+
+
+/* Keep dialog controls in the visible viewport when mobile browser bars expand. */
+@media (max-width: 639px) {
+  [data-app-dialog] {
+    --app-dialog-bottom-padding: 3rem;
+    top: 50dvh;
+    max-height: calc(100dvh - 2rem - env(safe-area-inset-top) - env(safe-area-inset-bottom));
+  }
+}

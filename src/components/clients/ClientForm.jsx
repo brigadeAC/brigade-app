@@ -49,25 +49,6 @@ export default function ClientForm({ open, onOpenChange, client, onSubmit }) {
   const [coachChoice, setCoachChoice] = useState(null);
   const coachChanged = coachChoice !== null && coachChoice !== (client?.trainer_id || "");
 
-  const saveCoach = async () => {
-    const trainerId = coachChoice || null;
-    setIsLoading(true);
-    setSaveError("");
-    try {
-      const saved = await onSubmit({ trainer_id: trainerId });
-      if ((saved?.trainer_id || null) !== trainerId || !saved?.id) {
-        throw new Error("Could not confirm the coach assignment. Reopen the client and try again.");
-      }
-      setCoachChoice(null);
-      toast.success("Coach assignment saved");
-      onOpenChange(false);
-    } catch (error) {
-      setSaveError(error.message || "Failed to save coach assignment");
-    } finally {
-      setIsLoading(false);
-    }
-  };
-
   React.useEffect(() => {
     setCoachChoice(null);
     setSaveError("");
@@ -119,7 +100,7 @@ export default function ClientForm({ open, onOpenChange, client, onSubmit }) {
       }
 
       const saved = await onSubmit(dataToSubmit);
-      if (client && coachChanged && (saved?.trainer_id || null) !== dataToSubmit.trainer_id) {
+      if (client && coachChanged && (!saved?.id || (saved.trainer_id || null) !== dataToSubmit.trainer_id)) {
         throw new Error("Could not confirm the coach assignment. Reopen the client and try again.");
       }
       
@@ -169,12 +150,6 @@ export default function ClientForm({ open, onOpenChange, client, onSubmit }) {
               setSaveError("");
             }}
           />
-          {client && (
-            <Button type="button" variant="outline" onClick={saveCoach} disabled={!coachChanged || isLoading}>
-              Save Coach
-            </Button>
-          )}
-          {saveError && <p role="alert" className="text-sm text-destructive">{saveError}</p>}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div className="space-y-2">
               <Label htmlFor="full_name">Full Name *</Label>
@@ -228,7 +203,7 @@ export default function ClientForm({ open, onOpenChange, client, onSubmit }) {
                 <Input
                   id="date_of_birth"
                   type="date"
-                  className="pl-10"
+                  className="min-w-0 pl-10"
                   value={formData.date_of_birth}
                   onChange={(e) => handleChange("date_of_birth", e.target.value)}
                 />
@@ -270,7 +245,8 @@ export default function ClientForm({ open, onOpenChange, client, onSubmit }) {
 
           <p className="text-sm text-slate-500 italic">Additional information will be collected during client onboarding.</p>
 
-          <div className="flex justify-end gap-3 pt-4 border-t">
+          {saveError && <p role="alert" className="text-sm text-destructive">{saveError}</p>}
+          <div className="flex flex-wrap justify-end gap-3 pt-4 border-t">
             <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
               Cancel
             </Button>
