@@ -74,16 +74,8 @@ export default function ClientForm({ open, onOpenChange, client, onSubmit }) {
         height_cm: formData.height_cm ? parseFloat(formData.height_cm) : undefined,
         weight_kg: formData.weight_kg ? parseFloat(formData.weight_kg) : undefined,
         body_fat_percentage: formData.body_fat_percentage ? parseFloat(formData.body_fat_percentage) : undefined,
-        measurements: {
-          ...formData.measurements,
-          chest: formData.measurements.chest ? parseFloat(formData.measurements.chest) : undefined,
-          waist: formData.measurements.waist ? parseFloat(formData.measurements.waist) : undefined,
-          hips: formData.measurements.hips ? parseFloat(formData.measurements.hips) : undefined,
-          biceps_left: formData.measurements.biceps_left ? parseFloat(formData.measurements.biceps_left) : undefined,
-          biceps_right: formData.measurements.biceps_right ? parseFloat(formData.measurements.biceps_right) : undefined,
-          thigh_left: formData.measurements.thigh_left ? parseFloat(formData.measurements.thigh_left) : undefined,
-          thigh_right: formData.measurements.thigh_right ? parseFloat(formData.measurements.thigh_right) : undefined,
-        }
+        // Imported clients may have no measurement record. Preserve it as-is.
+        measurements: formData.measurements,
       };
       
       // Remove empty string values
