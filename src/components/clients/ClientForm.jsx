@@ -45,6 +45,33 @@ export default function ClientForm({ open, onOpenChange, client, onSubmit }) {
 
   const [formData, setFormData] = useState(client || defaultFormData);
   const [isLoading, setIsLoading] = useState(false);
+  const [saveError, setSaveError] = useState("");
+  const [coachChoice, setCoachChoice] = useState(null);
+  const coachChanged = coachChoice !== null && coachChoice !== (client?.trainer_id || "");
+
+  const saveCoach = async () => {
+    const trainerId = coachChoice || null;
+    setIsLoading(true);
+    setSaveError("");
+    try {
+      const saved = await onSubmit({ trainer_id: trainerId });
+      if ((saved?.trainer_id || null) !== trainerId || !saved?.id) {
+        throw new Error("Could not confirm the coach assignment. Reopen the client and try again.");
+      }
+      setCoachChoice(null);
+      toast.success("Coach assignment saved");
+      onOpenChange(false);
+    } catch (error) {
+      setSaveError(error.message || "Failed to save coach assignment");
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  React.useEffect(() => {
+    setCoachChoice(null);
+    setSaveError("");
+  }, [open, client?.id]);
 
   React.useEffect(() => {
     if (open) {
@@ -55,8 +82,9 @@ export default function ClientForm({ open, onOpenChange, client, onSubmit }) {
   const handleSubmit = async (e) => {
     e.preventDefault();
     setIsLoading(true);
+    setSaveError("");
     try {
-      const user = await base44.auth.me();
+      const user = client ? null : await base44.auth.me();
       
       // Convert numeric strings to numbers
       const dataToSubmit = {
@@ -84,18 +112,21 @@ export default function ClientForm({ open, onOpenChange, client, onSubmit }) {
       
       if (!client) {
         dataToSubmit.trainer_id = formData.trainer_id || user.id;
-      } else if ((formData.trainer_id || "") !== (client.trainer_id || "")) {
-        dataToSubmit.trainer_id = formData.trainer_id || null;
+      } else if (coachChanged) {
+        dataToSubmit.trainer_id = coachChoice || null;
       } else {
         delete dataToSubmit.trainer_id;
       }
 
-      await onSubmit(dataToSubmit);
+      const saved = await onSubmit(dataToSubmit);
+      if (client && coachChanged && (saved?.trainer_id || null) !== dataToSubmit.trainer_id) {
+        throw new Error("Could not confirm the coach assignment. Reopen the client and try again.");
+      }
       
       toast.success(client ? "Client saved" : "Client added");
       onOpenChange(false);
     } catch (error) {
-      toast.error(error.message || "Failed to save client");
+      setSaveError(error.message || "Failed to save client");
     } finally {
       setIsLoading(false);
     }
@@ -131,9 +162,19 @@ export default function ClientForm({ open, onOpenChange, client, onSubmit }) {
           <ClientCoachSelect
             open={open}
             editing={!!client}
-            value={formData.trainer_id || ""}
-            onChange={(id) => handleChange("trainer_id", id)}
+            value={client ? (coachChoice ?? client.trainer_id ?? "") : (formData.trainer_id || "")}
+            onChange={(id) => {
+              if (client) setCoachChoice(id);
+              else handleChange("trainer_id", id);
+              setSaveError("");
+            }}
           />
+          {client && (
+            <Button type="button" variant="outline" onClick={saveCoach} disabled={!coachChanged || isLoading}>
+              Save Coach
+            </Button>
+          )}
+          {saveError && <p role="alert" className="text-sm text-destructive">{saveError}</p>}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div className="space-y-2">
               <Label htmlFor="full_name">Full Name *</Label>

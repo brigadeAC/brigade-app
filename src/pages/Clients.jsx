@@ -94,20 +94,12 @@ export default function Clients() {
   });
 
   const handleSubmitClient = async (data, target = editingClient) => {
-    try {
-      if (target) {
-        await updateClientMutation.mutateAsync({ id: target.id, data });
-      } else {
-        const created = await createClientMutation.mutateAsync(data);
-        // Next step for a new client: send them their link.
-        if (created?.id && created.email) setAccessFor(created);
-      }
-      setEditingClient(null);
-      setShowClientForm(false);
-    } catch (error) {
-      // The form shows the message and stays open.
-      throw error;
+    if (target) {
+      return updateClientMutation.mutateAsync({ id: target.id, data });
     }
+    const created = await createClientMutation.mutateAsync(data);
+    if (created?.id && created.email) setAccessFor(created);
+    return created;
   };
 
   const handleDeleteClient = async () => {
@@ -279,7 +271,10 @@ export default function Clients() {
 
       <ClientForm
         open={showClientForm}
-        onOpenChange={setShowClientForm}
+        onOpenChange={(open) => {
+          setShowClientForm(open);
+          if (!open) setEditingClient(null);
+        }}
         client={editingClient}
         onSubmit={handleSubmitClient}
       />
