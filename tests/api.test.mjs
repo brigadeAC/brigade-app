@@ -685,6 +685,25 @@ test('programs: today shows today, messages send once, nothing goes early', asyn
   assert.equal(msgs.filter((m) => m === 'This is day two').length, 0, 'tomorrow is not sent early');
 });
 
+test('program calendars load when the program references over 100 lessons', async () => {
+  const member = members.bob;
+  const program = await api.create('Program', { name: 'Long program', duration_weeks: 20, status: 'published' }, coach.token);
+  const lessons = await api.create('Lesson', Array.from({ length: 105 }, (_, i) => ({ title: `Long lesson ${i + 1}` })), coach.token);
+  await api.create('ProgramItem', lessons.map((lesson, index) => ({
+    program_id: program.id, day: index + 1, type: 'lesson', lesson_id: lesson.id,
+  })), coach.token);
+  const start = eastern().date;
+  const enrollment = await api.fn('enrollInProgram', {
+    program_id: program.id, client_id: member.client.id, start_date: start,
+  }, coach.token);
+  assert.equal(enrollment.success, true, enrollment.error);
+  const calendar = await api.fn('programCalendar', {
+    enrollment_id: enrollment.enrollment.id, from: start, to: start,
+  }, member.token);
+  assert.equal(calendar.success, true, calendar.error);
+  assert.equal(calendar.days[0].items[0].ref.lesson.title, 'Long lesson 1');
+});
+
 /* ---------------- passkeys ---------------- */
 test('passkeys: set up, sign in, and every way it must refuse', async () => {
   const { origin, hostname } = new URL(srv.base);

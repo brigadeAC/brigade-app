@@ -93,10 +93,10 @@ export default function Clients() {
     onSuccess: () => queryClient.invalidateQueries({ queryKey: ["clients"] }),
   });
 
-  const handleSubmitClient = async (data) => {
+  const handleSubmitClient = async (data, target = editingClient) => {
     try {
-      if (editingClient) {
-        await updateClientMutation.mutateAsync({ id: editingClient.id, data });
+      if (target) {
+        await updateClientMutation.mutateAsync({ id: target.id, data });
       } else {
         const created = await createClientMutation.mutateAsync(data);
         // Next step for a new client: send them their link.
@@ -163,7 +163,7 @@ export default function Clients() {
             Import
           </Button>
           <Button 
-            onClick={() => { setEditingClient(null); setShowOnboarding(true); }}
+            onClick={() => { setSelectedClient(null); setShowOnboarding(true); }}
             className="bg-gradient-to-r from-primary to-primary hover:from-primary hover:to-primary shadow-lg shadow-primary/25"
           >
             <Plus className="w-4 h-4 mr-2" />
@@ -256,7 +256,7 @@ export default function Clients() {
           title="Add your first client"
           description="Clients get their own portal where they see the plans you assign and log their training."
           actionLabel="Onboard a client"
-          onAction={() => setShowOnboarding(true)}
+          onAction={() => { setSelectedClient(null); setShowOnboarding(true); }}
           secondaryLabel="Import from CSV"
           onSecondary={() => navigate(createPageUrl("BulkImport"))}
           hints={[
@@ -272,7 +272,7 @@ export default function Clients() {
         open={showOnboarding}
         onOpenChange={setShowOnboarding}
         client={selectedClient}
-        onSubmit={handleSubmitClient}
+        onSubmit={(data) => handleSubmitClient(data, selectedClient)}
       />
 
       <AppAccessDialog client={accessFor} open={!!accessFor} onOpenChange={(v) => !v && setAccessFor(null)} />

@@ -455,6 +455,15 @@ function staffFieldViolation(user, type, fields, existing = null) {
   }
   return null;
 }
+async function validClientCoach(env, id) {
+  if (id === null || id === '') return true;
+  if (typeof id !== 'string') return false;
+  const row = await env.DB.prepare('SELECT * FROM users WHERE id = ?').bind(id).first();
+  if (!row) return false;
+  const coach = userRow(row);
+  coach.role = resolveRole(env, coach.email, coach.role);
+  return !coach.disabled && isStaff(coach);
+}
 function staffRole(user) {
   if (!user) return null;
   if (user.role === 'admin') return 'admin';
@@ -1761,9 +1770,10 @@ async function buildProgramDays(env, enrollment, from, to, { includeSkipped = tr
   const today = programToday();
   const eid = enrollment.id;
 
+  // D1 limits bound variables per statement. Bind each ID list as one JSON array.
   const lessonIds = [...new Set(eff.filter((i) => i.type === 'lesson' && i.lesson_id).map((i) => i.lesson_id))];
   const [lessons, completions, checkins, msgLogs, habits, workoutLogs] = await Promise.all([
-    lessonIds.length ? selectEntities(env, 'Lesson', `id IN (${inList(lessonIds)})`, lessonIds) : [],
+    lessonIds.length ? selectEntities(env, 'Lesson', 'id IN (SELECT value FROM json_each(?))', [JSON.stringify(lessonIds)]) : [],
     selectEntities(env, 'LessonCompletion', "json_extract(data,'$.enrollment_id') = ?", [eid]),
     selectEntities(env, 'CheckinResponse', "json_extract(data,'$.enrollment_id') = ?", [eid]),
     selectEntities(env, 'ProgramMessageLog', "json_extract(data,'$.enrollment_id') = ?", [eid]),
@@ -1772,7 +1782,7 @@ async function buildProgramDays(env, enrollment, from, to, { includeSkipped = tr
   ]);
   const habitIds = habits.map((h) => h.id);
   const habitLogs = habitIds.length
-    ? await selectEntities(env, 'HabitLog', `json_extract(data,'$.habit_id') IN (${inList(habitIds)}) AND json_extract(data,'$.date') BETWEEN ? AND ?`, [...habitIds, from, to])
+    ? await selectEntities(env, 'HabitLog', `json_extract(data,'$.habit_id') IN (SELECT value FROM json_each(?)) AND json_extract(data,'$.date') BETWEEN ? AND ?`, [JSON.stringify(habitIds), from, to])
     : [];
 
   const lessonById = new Map(lessons.map((l) => [l.id, l]));
@@ -7324,7 +7334,7 @@ async function runFunction(name, payload, ctx) {
       if (!isStaff(user)) return { success: false, error: 'Only coaches can see this.' };
       const { results } = await env.DB.prepare(`SELECT * FROM users ORDER BY full_name`).all();
       const coaches = results.map(userRow).map((u) => ({ ...u, role: resolveRole(env, u.email, u.role) }))
-        .filter(isStaff).map((u) => ({ id: u.id, full_name: u.full_name || u.email, email: u.email }));
+        .filter((u) => isStaff(u) && !u.disabled).map((u) => ({ id: u.id, full_name: u.full_name || u.email, email: u.email }));
       return { success: true, coaches };
     }
 
@@ -10226,6 +10236,9 @@ async function handleRequest(context) {
             if (violation) return err(violation, 403);
             const staffLimit = staffFieldViolation(user, type, fields);
             if (staffLimit) return err(staffLimit, 403);
+            if (type === 'Client' && 'trainer_id' in fields && !(await validClientCoach(env, fields.trainer_id))) {
+              return err('Choose an active coach.', 400);
+            }
             // One Client record per email per coach. A duplicate splits the
             // member's plans and logs across two records.
             if (type === 'Client' && fields.email && fields.trainer_id) {
@@ -10280,6 +10293,9 @@ async function handleRequest(context) {
           if (violation) return err(violation, 403);
           const staffLimit = staffFieldViolation(user, type, fields, data);
           if (staffLimit) return err(staffLimit, 403);
+          if (type === 'Client' && 'trainer_id' in fields && fields.trainer_id !== data.trainer_id && !(await validClientCoach(env, fields.trainer_id))) {
+            return err('Choose an active coach.', 400);
+          }
           if (sharedWriteDenied(type, row, user, fields)) return err('Only the author can edit this.', 403);
           if (type === 'ClassSession' && isStaff(user)) await normalizeClassSession(env, fields, data);
           if (type === 'Movement' || type === 'Benchmark') normalizeLibraryFields(type, fields); // Phase 3 editor

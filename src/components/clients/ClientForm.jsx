@@ -1,3 +1,4 @@
+import ClientCoachSelect from "./ClientCoachSelect";
 import React, { useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -60,7 +61,6 @@ export default function ClientForm({ open, onOpenChange, client, onSubmit }) {
       // Convert numeric strings to numbers
       const dataToSubmit = {
         ...formData,
-        trainer_id: user?.id,
         custom_id: client?.custom_id || `CLIEN-${String(Math.floor(1000 + Math.random() * 9000))}`,
         height_cm: formData.height_cm ? parseFloat(formData.height_cm) : undefined,
         weight_kg: formData.weight_kg ? parseFloat(formData.weight_kg) : undefined,
@@ -82,6 +82,14 @@ export default function ClientForm({ open, onOpenChange, client, onSubmit }) {
         if (dataToSubmit[key] === "") dataToSubmit[key] = undefined;
       });
       
+      if (!client) {
+        dataToSubmit.trainer_id = formData.trainer_id || user.id;
+      } else if ((formData.trainer_id || "") !== (client.trainer_id || "")) {
+        dataToSubmit.trainer_id = formData.trainer_id || null;
+      } else {
+        delete dataToSubmit.trainer_id;
+      }
+
       await onSubmit(dataToSubmit);
       
       toast.success(client ? "Client saved" : "Client added");
@@ -120,6 +128,12 @@ export default function ClientForm({ open, onOpenChange, client, onSubmit }) {
         </DialogHeader>
 
         <form onSubmit={handleSubmit} className="space-y-5 mt-4">
+          <ClientCoachSelect
+            open={open}
+            editing={!!client}
+            value={formData.trainer_id || ""}
+            onChange={(id) => handleChange("trainer_id", id)}
+          />
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div className="space-y-2">
               <Label htmlFor="full_name">Full Name *</Label>

@@ -184,4 +184,10 @@ test('personal training clients: coaching details only for their coach, managers
   // Managers see everything.
   assert.equal((await api.call('GET', `entities/Client/${pt.id}`, undefined, manager.token)).data.injuries, 'Left knee');
   assert.ok((await api.call('GET', 'entities/ClientNote', undefined, manager.token)).data.some((n) => n.note === 'PT note'));
+  const reassigned = await api.update('Client', pt.id, { trainer_id: other.id }, manager.token);
+  assert.equal(reassigned.status, 200);
+  assert.equal(reassigned.data.trainer_id, other.id);
+  assert.equal((await api.call('GET', `entities/Client/${pt.id}`, undefined, other.token)).data.injuries, 'Left knee');
+  assert.equal((await api.call('GET', `entities/Client/${pt.id}`, undefined, coach.token)).data.injuries, undefined);
+  assert.equal((await api.update('Client', pt.id, { trainer_id: 'unknown-coach' }, manager.token)).status, 400);
 });

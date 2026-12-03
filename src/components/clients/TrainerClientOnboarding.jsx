@@ -1,3 +1,4 @@
+import ClientCoachSelect from "./ClientCoachSelect";
 import React, { useState, useEffect, useRef } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -209,7 +210,6 @@ export default function TrainerClientOnboarding({ open, onOpenChange, client, on
       
       const dataToSubmit = {
         ...formData,
-        trainer_id: user?.id,
         user_id: clientUserId,
         age: formData.age ? parseInt(formData.age) : undefined,
         height_cm: formData.height_cm ? parseHeight(formData.height_cm) : undefined,
@@ -234,6 +234,14 @@ export default function TrainerClientOnboarding({ open, onOpenChange, client, on
         if (dataToSubmit[key] === "") dataToSubmit[key] = undefined;
       });
       
+      if (!client) {
+        dataToSubmit.trainer_id = formData.trainer_id || user.id;
+      } else if ((formData.trainer_id || "") !== (client.trainer_id || "")) {
+        dataToSubmit.trainer_id = formData.trainer_id || null;
+      } else {
+        delete dataToSubmit.trainer_id;
+      }
+
       await onSubmit(dataToSubmit);
       
       if (!client) {
@@ -300,6 +308,12 @@ export default function TrainerClientOnboarding({ open, onOpenChange, client, on
             {currentStep === 0 && (
               <div className="space-y-4 animate-in fade-in slide-in-from-right-4 duration-300">
                 <h3 className="text-lg font-semibold text-foreground tracking-wide border-b border-border pb-2">Basic Information</h3>
+                <ClientCoachSelect
+                  open={open}
+                  editing={!!client}
+                  value={formData.trainer_id || ""}
+                  onChange={(id) => handleChange("trainer_id", id)}
+                />
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-5">
                   <div className="space-y-2">
                     <Label htmlFor="full_name" className="text-muted-foreground">Full Name *</Label>
